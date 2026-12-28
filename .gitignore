@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.exe
+*.pdb
+
+# Models you try out; the ones in samples/ belong to the project.
+*.stl
+*.3mf
+!/samples/*.stl
+!/samples/*.3mf
