@@ -1,0 +1,9 @@
+[package]
+name = "windows-link"
+version = "0.2.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Local override: links Windows functions through a prebuilt import library, so no dlltool/assembler is needed"
+
+[target.'cfg(all(target_arch = "x86_64", target_env = "gnu"))'.dependencies]
+windows_x86_64_gnu = "0.53.1"

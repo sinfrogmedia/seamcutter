@@ -1,0 +1,41 @@
+[package]
+name = "seamcutter"
+version = "0.2.0"
+edition = "2024"
+description = "Cut STL and 3MF models into printable pieces along seams you control"
+# Updates are looked for among the releases of this repository.
+repository = "https://github.com/sinfrogmedia/seamcutter"
+license = "MIT"
+readme = "README.md"
+keywords = ["3d-printing", "stl", "3mf", "mesh"]
+categories = ["graphics"]
+# A desktop app, not a library to publish on crates.io.
+publish = false
+
+[features]
+# A build to try things out beside the released one: it has a name and settings
+# of its own and never updates itself.
+staging = []
+
+[dependencies]
+manifold-rust = { version = "0.19.10", features = ["parallel"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+rfd = { version = "0.18", default-features = false }
+glam = { version = "0.34", features = ["serde"] }
+zip = { version = "4", default-features = false, features = ["deflate"] }
+quick-xml = "0.43"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+memchr = "2"
+
+[patch.crates-io]
+# Lets the project build with a plain rustup install (no MinGW or Visual
+# Studio needed). See vendor/windows-link/src/lib.rs.
+windows-link = { path = "vendor/windows-link" }
+
+# Keep the geometry code fast even in debug builds.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
