@@ -51,7 +51,7 @@ fn main() {
         ..Part::new(name, Mesh::from_solid(s))
     };
     let parts = [part("Body", "1", &body.difference(&head)), part("Head", "2", &head)];
-    write_3mf(&folder.join("figure parts.3mf"), &parts).unwrap();
+    write_3mf(&folder.join("figure parts.3mf"), &parts, &[]).unwrap();
 
     if let Some(detail) = args.next() {
         let n: i32 = detail.parse().unwrap();
