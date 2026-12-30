@@ -39,4 +39,9 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME dist/SeamCutter.exe dist/SeamCutter-windows.zip --title "SeamCutter $env:GITHUB_REF_NAME" --generate-notes
+        run: |
+          $made = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          if ($made -contains $env:GITHUB_REF_NAME) { Write-Output 'This release was already made by hand.'; exit 0 }
+          $notes = "docs/releases/$env:GITHUB_REF_NAME.md"
+          $what = if (Test-Path $notes) { '--notes-file', $notes } else { '--generate-notes' }
+          gh release create $env:GITHUB_REF_NAME dist/SeamCutter-Setup.exe dist/SeamCutter.exe dist/SeamCutter-windows.zip --title "SeamCutter $env:GITHUB_REF_NAME" @what
