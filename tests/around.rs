@@ -131,7 +131,7 @@ fn a_step_sits_in_its_pocket() {
     let film = Film::new(&skin, &slices(&skin, 20.0, 1.0)[0], 1.0);
     let plain = cut(&skin, &film, None).unwrap();
     for flip in [false, true] {
-        let recess = Recess { depth: 2.0, rim: 3.0, slope: 45.0, gap: 0.15, flip };
+        let recess = Recess { depth: 2.0, rim: 3.0, slope: 45.0, gap: 0.15, flip, taper: 10.0 };
         let made = cut(&skin, &film, Some(Join::Recess(recess))).unwrap();
         assert_eq!(made.rim, Some(3.0));
         near(made.above.intersection(&made.below).volume(), 0.0, 1e-3);

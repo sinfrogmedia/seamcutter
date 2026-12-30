@@ -5,6 +5,7 @@
 use crate::mesh::{Lists, Mesh, dv};
 use crate::paint::{Colored, clean, joined, smooth_normals};
 use crate::pick::Picker;
+use crate::stop;
 use serde::{Deserialize, Serialize};
 use glam::{DMat3, DQuat, DVec3};
 use manifold_rust::manifold::Manifold;
@@ -34,12 +35,41 @@ pub struct Loop {
     /// The same for a single area of the color `filament`: a point on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<DVec3>,
+    /// Further areas that come off with it: a point on each, and its color.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<(DVec3, u8)>,
+    /// Areas that don't touch these. Each line makes a piece of its own, one
+    /// after the other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apart: Vec<Loop>,
+    /// This one gets plain faces for glue, whatever joint the others have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub glue: bool,
+    /// What to call the piece that comes off, if that is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 impl Loop {
     /// Whether the cut follows the paint rather than a film across the line.
     pub fn exact(&self) -> bool {
         self.area.is_some() || !self.colors.is_empty()
+    }
+
+    /// The colored areas that come off, if it goes around such.
+    pub fn picks(&self) -> Vec<(DVec3, u8)> {
+        self.area.iter().map(|at| (*at, self.filament)).chain(self.more.iter().copied()).collect()
+    }
+
+    /// This line without those that make further pieces, and then each of them.
+    pub fn each(&self) -> impl Iterator<Item = Loop> + '_ {
+        let first = Loop { apart: vec![], ..self.clone() };
+        std::iter::once(first).chain(self.apart.iter().cloned())
+    }
+
+    /// The points of all lines, to tell whether anything has changed.
+    pub fn trail(&self) -> Vec<DVec3> {
+        std::iter::once(self).chain(&self.apart).flat_map(|l| l.points.iter().copied()).collect()
     }
 
     pub fn length(&self) -> f64 {
@@ -113,6 +143,14 @@ impl Skin {
     pub fn new(solid: Manifold) -> Self {
         let mesh = Mesh::from_solid(&solid);
         let (lo, hi) = mesh.bounds();
+        Self { solid, tall: (hi - lo).length(), picker: Picker::new(&mesh), mesh }
+    }
+
+    /// One of a mesh that is closed, without the solid. That is enough to cut
+    /// along colors, and takes far less memory.
+    pub fn of_mesh(mesh: Mesh) -> Self {
+        let (lo, hi) = mesh.bounds();
+        let solid = Manifold::empty();
         Self { solid, tall: (hi - lo).length(), picker: Picker::new(&mesh), mesh }
     }
 
@@ -282,6 +320,7 @@ pub fn slices(skin: &Skin, shortest: f64, smooth: f64) -> Vec<Loop> {
 pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(items.len());
     let turn = AtomicUsize::new(0);
+    let place = &stop::here();
     let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
         let work = || {
             let mut done = Vec::new();
@@ -291,8 +330,10 @@ pub(crate) fn side_by_side<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R 
                 done.push((i, job(item)));
             }
         };
-        let jobs: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        let jobs: Vec<_> = (0..threads).map(|_| s.spawn(move || stop::at(place, work))).collect();
+        jobs.into_iter()
+            .flat_map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
     });
     done.sort_unstable_by_key(|d| d.0);
     done.into_iter().map(|d| d.1).collect()
@@ -586,8 +627,18 @@ pub struct Recess {
     pub slope: f64,
     /// Space around it.
     pub gap: f64,
-    /// Put the step on the side that `Film::up` points to.
+    /// Put the step on the side that `Film::up` points to, or on what was not
+    /// picked.
     pub flip: bool,
+    /// How much a picked part's body narrows, in degrees from upright.
+    #[serde(default = "Recess::taper")]
+    pub taper: f64,
+}
+
+impl Recess {
+    pub fn taper() -> f64 {
+        10.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -603,6 +654,8 @@ pub struct Halves {
     pub pegs: usize,
     /// The rim that was left around the step, if there is one.
     pub rim: Option<f64>,
+    /// Whether what was picked, or sent to the second piece, is above.
+    pub second_up: bool,
 }
 
 fn cylinder(at: DVec3, turn: DQuat, from: f64, to: f64, radius: f64) -> Manifold {
@@ -685,7 +738,7 @@ impl Sides {
     pub(crate) fn new(skin: &Skin, film: &Film) -> Result<Self, String> {
         /// Wide enough for the two sides to come apart, too thin to see.
         const KERF: f64 = 0.01;
-        let mesh = Mesh::from_solid(&skin.solid.difference(&film.sheet(KERF)));
+        let mesh = Mesh::from_solid(&stop::boolean(&skin.solid, &film.sheet(KERF), OpType::Subtract));
         let picker = Picker::new(&mesh);
         let (bodies, owner) = bodies(&mesh, &picker);
         let mut side: Vec<[usize; 2]> = vec![[0; 2]; bodies.len()];
@@ -785,7 +838,10 @@ pub fn cut(skin: &Skin, film: &Film, join: Option<Join>) -> Result<Halves, Strin
 
 /// The same with a skin that may be let go of on the way.
 pub fn cut_whole(skin: Whole, film: &Film, join: Option<Join>) -> Result<Halves, String> {
-    let [mut above, mut below] = Sides::new(&skin, film)?.solids(&film.rings[RINGS]);
+    let sides = Sides::new(&skin, film)?;
+    stop::check(0.5);
+    let [mut above, mut below] = sides.solids(&film.rings[RINGS]);
+    stop::check(0.7);
     if let Some(Join::Pegs(p)) = join {
         return Ok(pegged(skin, film, &p, above, below));
     }
@@ -814,11 +870,117 @@ pub fn cut_whole(skin: Whole, film: &Film, join: Option<Join>) -> Result<Halves,
         if let Some((step, room)) = found {
             // One after the other, each in place of what it is made from.
             let (has, takes) = if r.flip { (&mut above, &mut below) } else { (&mut below, &mut above) };
-            *has = has.union(&step);
-            *takes = takes.difference(&room);
+            *has = stop::boolean(has, &step, OpType::Add);
+            stop::check(0.85);
+            *takes = stop::boolean(takes, &room, OpType::Subtract);
         }
     }
-    Ok(Halves { above, below, pegs: 0, rim })
+    Ok(Halves { above, below, pegs: 0, rim, second_up: false })
+}
+
+/// What a joint will look like inside the model, before anything is cut.
+#[derive(Default)]
+pub struct Ghost {
+    pub tris: Vec<[DVec3; 3]>,
+    pub lines: Vec<[DVec3; 2]>,
+    /// Whether there is room for it.
+    pub fits: bool,
+    /// How deep it gets if there is no room for all of its depth.
+    pub only: Option<f64>,
+    /// The way that it goes in, if that isn't the film's.
+    pub way: Option<DVec3>,
+}
+
+impl Ghost {
+    fn add(&mut self, solid: &Manifold) {
+        let mesh = Mesh::from_solid(solid);
+        self.tris.extend(mesh.tris.iter().map(|t| t.map(|i| mesh.verts[i as usize])));
+        self.add_edges(&mesh);
+    }
+
+    /// Shows another one together with it.
+    pub fn with(mut self, other: Ghost) -> Ghost {
+        self.tris.extend(other.tris);
+        self.lines.extend(other.lines);
+        self.fits &= other.fits;
+        self.only = match (self.only, other.only) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self
+    }
+
+    pub(crate) fn add_edges(&mut self, mesh: &Mesh) {
+        /// Edges that bend less than this are part of something round.
+        const FLAT: f64 = 0.9;
+        let next = mesh.neighbours();
+        let at = |t: usize| mesh.tris[t].map(|i| mesh.verts[i as usize]);
+        let normals: Vec<DVec3> = (0..mesh.tris.len())
+            .map(|t| {
+                let [a, b, c] = at(t);
+                (b - a).cross(c - a).normalize_or_zero()
+            })
+            .collect();
+        for t in 0..mesh.tris.len() {
+            let corners = at(t);
+            for k in 0..3 {
+                let n = next[t][k];
+                if n != usize::MAX && t < n && normals[t].dot(normals[n]) < FLAT {
+                    self.lines.push([corners[k], corners[(k + 1) % 3]]);
+                }
+            }
+        }
+    }
+}
+
+/// Shows a joint on the film of a line. Recesses along paint are in `apart`.
+pub fn ghost(skin: &Skin, film: &Film, join: &Join) -> Ghost {
+    let mut out = Ghost::default();
+    match join {
+        Join::Pegs(p) => {
+            let turn = DQuat::from_rotation_arc(DVec3::Z, if p.flip { -film.up } else { film.up });
+            let places = film.places(skin, p, turn);
+            out.fits = places.len() >= p.count;
+            for at in places {
+                out.add(&cylinder(at, turn, 0.0, p.depth, p.diameter / 2.0));
+            }
+        }
+        Join::Recess(r) => {
+            let way = if r.flip { -film.up } else { film.up };
+            for wide in [1.0, 1.5, 2.0, 3.0, 4.0].map(|n| r.rim * n) {
+                let Some(wall) = film.step(way, wide - r.gap - 0.8, r.depth + r.gap + 0.8, r.slope)
+                else {
+                    break;
+                };
+                let Some(step) = film.step(way, wide, r.depth, r.slope) else { break };
+                // What is seen of it is within the model, or nearly so.
+                let corners = Mesh::from_solid(&wall).verts;
+                let film_side = |p: &&DVec3| {
+                    film.rings.iter().flatten().any(|q| q.distance_squared(**p) < 0.25)
+                };
+                let free = corners.iter().filter(|p| !skin.inside(**p) && !film_side(p)).count();
+                if free * 50 > corners.len() {
+                    if out.tris.is_empty() {
+                        out.add(&step);
+                    }
+                    continue;
+                }
+                (out.tris, out.lines, out.fits) = (vec![], vec![], true);
+                out.add(&step);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Along an axis if that is nearly the same.
+pub(crate) fn straightened(way: DVec3, near: f64) -> DVec3 {
+    let axis = [DVec3::X, DVec3::Y, DVec3::Z]
+        .into_iter()
+        .max_by(|a, b| a.dot(way).abs().total_cmp(&b.dot(way).abs()))
+        .map_or(way, |a| a * a.dot(way).signum());
+    if axis.dot(way) > near { axis } else { way }
 }
 
 /// Puts pegs on one side of the film, and holes for them in the other.
@@ -828,14 +990,16 @@ pub(crate) fn pegged(skin: Whole, film: &Film, p: &Pegs, above: Manifold, below:
     drop(skin);
     let (mut has, mut takes) = if p.flip { (above, below) } else { (below, above) };
     let mut placed = 0;
+    let count = places.len();
     for at in places {
+        stop::check(0.7 + 0.3 * placed as f32 / count as f32);
         has = has.union(&cylinder(at, turn, -1.0, p.depth, p.diameter / 2.0).difference(&has));
         takes = takes
             .difference(&cylinder(at, turn, -p.depth, p.depth + p.gap, p.diameter / 2.0 + p.gap));
         placed += 1;
     }
     let (above, below) = if p.flip { (has, takes) } else { (takes, has) };
-    Halves { above, below, pegs: placed, rim: None }
+    Halves { above, below, pegs: placed, rim: None, second_up: false }
 }
 
 /// Slivers of a color that belongs to the other side take the color beside

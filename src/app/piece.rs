@@ -106,8 +106,7 @@ impl Piece {
 
     /// The filament everything unpainted is printed with.
     pub fn filament(&self) -> u8 {
-        let set = self.settings.iter().find(|(key, _)| key == "extruder");
-        set.and_then(|(_, n)| n.parse().ok()).unwrap_or(1).clamp(1, paint::MOST)
+        filament_of(&self.settings)
     }
 
     pub fn set_filament(&mut self, filament: u8) {
@@ -135,6 +134,12 @@ impl Piece {
     fn weight(&self) -> usize {
         self.body.packed_weight()
     }
+}
+
+/// The filament that a piece with these settings is printed with.
+pub(super) fn filament_of(settings: &Settings) -> u8 {
+    let set = settings.iter().find(|(key, _)| key == "extruder");
+    set.and_then(|(_, n)| n.parse().ok()).unwrap_or(1).clamp(1, paint::MOST)
 }
 
 /// The pieces that belong with this one: the parts printed as one object.
@@ -272,6 +277,10 @@ pub(super) struct Lasso {
     pub spot: usize,
     pub shift: f64,
     pub dabs: Vec<Dab>,
+    /// Colored areas that were clicked: a point on each, and its color.
+    pub picks: Vec<(DVec3, u8)>,
+    /// Those of them whose part gets plain faces for glue.
+    pub glue: Vec<(DVec3, u8)>,
 }
 
 impl Lasso {
@@ -353,7 +362,7 @@ impl Default for Setup {
             plugged: Lasso { way: Way::Circle, ..Default::default() },
             joint: Joint::default(),
             recessed: false,
-            recess: Recess { depth: 2.0, rim: 3.0, slope: 45.0, gap: 0.15, flip: false },
+            recess: Recess { depth: 2.0, rim: 3.0, slope: 45.0, gap: 0.15, flip: false, taper: Recess::taper() },
             plug: Plug { depth: 4.0, taper: 0.9, gap: 0.15, flip: false },
             keyed: false,
             keys: vec![],
@@ -515,6 +524,10 @@ pub(super) struct Project {
     pub pieces: Vec<Piece>,
     /// The color of each filament.
     pub filaments: Vec<[u8; 3]>,
+    /// The filaments in the order the user put them in, which numbers them on
+    /// the screen and in files. The model itself keeps the numbers it has, so
+    /// nothing has to be painted again. May leave out some.
+    pub order: Vec<u8>,
     pub steps: Vec<Step>,
     /// Tells one state from another, to know what has been saved.
     pub version: u64,
@@ -536,15 +549,67 @@ impl Project {
     }
 
     pub fn filament_name(&self, filament: u8) -> String {
-        filament_name(&self.filaments, filament)
+        let number = self.number(filament);
+        match self.filaments.get(filament.max(1) as usize - 1) {
+            Some(rgb) => format!("{} (filament {number})", color_name(*rgb)),
+            None => format!("Filament {number}"),
+        }
+    }
+
+    /// The names of all filaments with a color.
+    pub fn filament_names(&self) -> Vec<String> {
+        (1..=self.count()).map(|n| self.filament_name(n)).collect()
+    }
+
+    fn count(&self) -> u8 {
+        self.filaments.len().min(255) as u8
+    }
+
+    /// All filaments with a color, in the order the user wants.
+    pub fn ordered(&self) -> Vec<u8> {
+        ordered(&self.order, self.count())
+    }
+
+    /// The number that a filament has for the user.
+    pub fn number(&self, filament: u8) -> u8 {
+        let at = self.ordered().iter().position(|n| *n == filament);
+        at.map_or(filament, |i| i as u8 + 1)
+    }
+
+    /// Sorts filaments the way the user did.
+    pub fn sorted(&self, mut list: Vec<u8>) -> Vec<u8> {
+        list.sort_by_key(|n| self.number(*n));
+        list
+    }
+
+    /// Puts the filaments in another order. Pieces that are called after their
+    /// filament get its new number.
+    pub fn reorder(&mut self, order: Vec<u8>) {
+        let old = self.filament_names();
+        self.order = order;
+        let new = self.filament_names();
+        for p in &mut self.pieces {
+            let at = p.filament() as usize - 1;
+            if let (Some(old), Some(new)) = (old.get(at), new.get(at)) {
+                for name in [&mut p.name, &mut p.base] {
+                    if name == old {
+                        name.clone_from(new);
+                    }
+                }
+            }
+        }
     }
 }
 
-pub(super) fn filament_name(filaments: &[[u8; 3]], filament: u8) -> String {
-    match filaments.get(filament.max(1) as usize - 1) {
-        Some(rgb) => format!("{} (filament {filament})", color_name(*rgb)),
-        None => format!("Filament {filament}"),
+/// Every filament once: first those in `order`, then the others.
+pub(super) fn ordered(order: &[u8], count: u8) -> Vec<u8> {
+    let mut list: Vec<u8> = Vec::new();
+    for n in order.iter().copied().chain(1..=count) {
+        if (1..=count).contains(&n) && !list.contains(&n) {
+            list.push(n);
+        }
     }
+    list
 }
 
 /// How much memory the pieces of these states take beyond those of `now`.
@@ -610,5 +675,25 @@ pub(super) fn color_name(rgb: [u8; 3]) -> &'static str {
         260.0..295.0 => "Purple",
         295.0..345.0 => "Pink",
         _ => "Red",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filaments_go_by_the_order_the_user_wants() {
+        let colors = vec![[255, 255, 255], [0, 0, 0], [250, 20, 20]];
+        let mut project = Project { filaments: colors, ..Default::default() };
+        assert_eq!(project.ordered(), [1, 2, 3]);
+        project.reorder(vec![3, 1, 2]);
+        assert_eq!([1, 2, 3, 4].map(|n| project.number(n)), [2, 3, 1, 4]);
+        assert_eq!(project.filament_name(3), "Red (filament 1)");
+        assert_eq!(project.sorted(vec![1, 2, 3]), [3, 1, 2]);
+        // A new color comes last, whatever a file says about the others.
+        project.filaments.push([0, 0, 255]);
+        assert_eq!(project.ordered(), [3, 1, 2, 4]);
+        assert_eq!(ordered(&[9, 2, 2, 0], 3), [2, 1, 3]);
     }
 }

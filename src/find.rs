@@ -745,9 +745,11 @@ impl Trial {
         Some(Self { line, areas, score: size / part.powf(2.0 / 3.0) })
     }
 
-    /// Tries several lines at once.
+    /// Tries several lines at once, but not all, as each needs a copy of the
+    /// model.
     pub fn all(skin: &Skin, lines: &[Loop]) -> Vec<Self> {
-        side_by_side(lines, |l| Self::new(skin, l.clone())).into_iter().flatten().collect()
+        let some = |some: &[Loop]| side_by_side(some, |l| Self::new(skin, l.clone()));
+        lines.chunks(4).flat_map(some).flatten().collect()
     }
 
     /// The largest share of a side's colors that lands on the other one.

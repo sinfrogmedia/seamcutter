@@ -1,5 +1,6 @@
 //! Finds newer versions among the project's GitHub releases and installs them.
 
+use crate::setup;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,8 @@ use std::process::{Command, Stdio};
 
 /// The file in a release that the program replaces itself with.
 pub const ASSET: &str = "SeamCutter.exe";
+/// The one that replaces it where only an administrator can.
+pub const SETUP: &str = "SeamCutter-Setup.exe";
 /// In bytes.
 const LARGEST: &str = "300000000";
 
@@ -34,8 +37,30 @@ impl Source {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
+    program: Download,
+    /// Releases before 1.0 have none.
+    setup: Option<Download>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Download {
     url: String,
     sha256: String,
+}
+
+impl Download {
+    fn get(&self) -> Result<Vec<u8>, String> {
+        let failed = |e: String| format!("Couldn't download the update: {e}");
+        let (status, data) = fetch(&self.url, 600).map_err(failed)?;
+        if status != 200 {
+            return Err(failed(format!("GitHub answered {status}")));
+        }
+        let sum: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+        if sum != self.sha256 || !data.starts_with(b"MZ") {
+            return Err("The update didn't arrive in one piece, so nothing was changed.".into());
+        }
+        Ok(data)
+    }
 }
 
 /// Gets a page or file with the curl that is part of Windows 10 and 11, along
@@ -85,15 +110,15 @@ pub fn newer(source: &Source, current: &str) -> Result<Option<Release>, String> 
         _ => return Ok(None),
     }
     let missing = format!("Version {tag} has no download that can be installed.");
-    let asset = data["assets"].as_array().into_iter().flatten().find(|a| a["name"] == ASSET);
-    let asset = asset.ok_or(&missing)?;
-    let url = asset["browser_download_url"].as_str().unwrap_or_default();
-    let sha256 = asset["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).ok_or(&missing)?;
-    if !url.starts_with(&source.downloads) {
-        return Err(missing);
-    }
+    let find = |name: &str| {
+        let asset = data["assets"].as_array()?.iter().find(|a| a["name"] == name)?;
+        let url = asset["browser_download_url"].as_str()?;
+        let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?.to_lowercase();
+        url.starts_with(&source.downloads).then(|| Download { url: url.into(), sha256 })
+    };
+    let program = find(ASSET).ok_or(missing)?;
     let version = tag.trim_start_matches('v').to_string();
-    Ok(Some(Release { version, url: url.into(), sha256: sha256.to_lowercase() }))
+    Ok(Some(Release { version, program, setup: find(SETUP) }))
 }
 
 fn beside(program: &Path, ending: &str) -> PathBuf {
@@ -103,15 +128,11 @@ fn beside(program: &Path, ending: &str) -> PathBuf {
 /// Downloads the release and puts it in the place of `program`, which may be
 /// running. It takes effect the next time that is started.
 pub fn install(release: &Release, program: &Path) -> Result<(), String> {
-    let failed = |e: String| format!("Couldn't download the update: {e}");
-    let (status, data) = fetch(&release.url, 600).map_err(failed)?;
-    if status != 200 {
-        return Err(failed(format!("GitHub answered {status}")));
+    let folder = program.parent().unwrap_or(program);
+    if setup::is_installed(folder) && !setup::writable(folder) {
+        return install_with_setup(release, folder);
     }
-    let sum: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
-    if sum != release.sha256 || !data.starts_with(b"MZ") {
-        return Err("The update didn't arrive in one piece, so nothing was changed.".into());
-    }
+    let data = release.program.get()?;
     let (new, old) = (beside(program, "new.exe"), beside(program, "old.exe"));
     let blocked = |e: std::io::Error| {
         format!("Couldn't replace {}: {e}. Nothing was changed.", program.display())
@@ -128,6 +149,23 @@ pub fn install(release: &Release, program: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&new);
         blocked(e)
     })
+}
+
+/// The same for a program in a folder such as Program Files. Windows asks the
+/// user whether that is fine.
+fn install_with_setup(release: &Release, folder: &Path) -> Result<(), String> {
+    let missing = || format!("Version {} has no setup program. Please get it from GitHub.", release.version);
+    let data = release.setup.as_ref().ok_or_else(missing)?.get()?;
+    let own = std::env::temp_dir().join(format!("seamcutter-update-{}", std::process::id()));
+    let program = own.join(SETUP);
+    let failed = |e: std::io::Error| format!("Couldn't prepare the update: {e}. Nothing was changed.");
+    std::fs::create_dir_all(&own).and_then(|()| std::fs::write(&program, &data)).map_err(failed)?;
+    let done = Command::new(&program).arg("--update").arg(folder).status();
+    let _ = std::fs::remove_dir_all(&own);
+    if done.map_err(failed)?.success() {
+        return Ok(());
+    }
+    Err("The update wasn't installed. Windows needs your OK for that, so try again and choose Yes.".into())
 }
 
 /// Removes the version that the last update replaced.

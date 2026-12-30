@@ -6,6 +6,8 @@
 //! `shot file.ppm`, `export3mf file`, `exportstl folder`, `quit`.
 //! `look x y z yaw pitch distance` turns the view to a point.
 //! `paint [...]` runs painter steps, written as in a project file.
+//! `bare on|top|bottom|off` shows only the model, and `pose n x y z yaw pitch roll` moves
+//! and turns the piece with that number, both for recordings.
 //! `mem name` prints how much memory is reserved, and the most there was.
 //! With `SEAMCUTTER_LIVE` set, the window can be used once the steps are done,
 //! and lines added to the file later are run as they come.
@@ -14,6 +16,10 @@ use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, pos2, vec2};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+
+/// Whether only the model is shown, for recordings: 1 for all of it, 2 and 3
+/// for the top and the bottom of a picture that is taller than the window.
+pub static BARE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub struct Autopilot {
     steps: VecDeque<String>,
@@ -35,6 +41,8 @@ pub enum Request {
     /// Look at a point, with a yaw, a pitch and a distance.
     Look([f32; 6]),
     Export { path: PathBuf, stl: bool },
+    /// Show a piece somewhere else: how far, and turned by how much.
+    Shift(usize, [f64; 6]),
     /// Paint these, as one touch.
     Paint(Vec<seamcutter::painter::Op>),
 }
@@ -64,6 +72,13 @@ impl Autopilot {
             let w: Vec<&str> = line.split(' ').collect();
             let mut push = |s: String| steps.push_back(s);
             match w[0] {
+                "add" => {
+                    // A click with Ctrl held down.
+                    push(format!("move {} {}", w[1], w[2]));
+                    for s in ["ctrl down", "down", "up", "ctrl up"] {
+                        push(s.into());
+                    }
+                }
                 "click" | "double" => {
                     push(format!("move {} {}", w[1], w[2]));
                     for _ in 0..if w[0] == "double" { 2 } else { 1 } {
@@ -84,16 +99,16 @@ impl Autopilot {
                     }
                     push("up".into());
                 }
-                "drag" | "rdrag" => {
-                    let right = if w[0] == "rdrag" { "r" } else { "" };
+                "drag" | "rdrag" | "mdrag" => {
+                    let which = w[0].trim_end_matches("drag");
                     let n: Vec<f32> = w[1..].iter().map(|v| v.parse().unwrap()).collect();
                     push(format!("move {} {}", n[0], n[1]));
-                    push(format!("{right}down"));
+                    push(format!("{which}down"));
                     for i in 1..=12 {
                         let t = i as f32 / 12.0;
                         push(format!("move {} {}", n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t));
                     }
-                    push(format!("{right}up"));
+                    push(format!("{which}up"));
                 }
                 _ => push(line.into()),
             }
@@ -151,6 +166,10 @@ impl Autopilot {
                 self.at = pos2(w[1].parse().unwrap(), w[2].parse().unwrap());
                 input.events.push(Event::PointerMoved(self.at));
             }
+            "ctrl" => {
+                let held = if w[1] == "down" { Modifiers::COMMAND } else { Modifiers::NONE };
+                input.events.push(Event::ModifiersChanged(held));
+            }
             "down" => {
                 input.events.push(button(PointerButton::Primary, true));
                 self.pressed = true;
@@ -203,6 +222,8 @@ impl Autopilot {
             }
             "rdown" => input.events.push(button(PointerButton::Secondary, true)),
             "rup" => input.events.push(button(PointerButton::Secondary, false)),
+            "mdown" => input.events.push(button(PointerButton::Middle, true)),
+            "mup" => input.events.push(button(PointerButton::Middle, false)),
             "rclick" => {
                 input.events.push(button(PointerButton::Secondary, true));
                 input.events.push(button(PointerButton::Secondary, false));
@@ -231,6 +252,14 @@ impl Autopilot {
                     modifiers,
                 });
             }
+            "bare" => {
+                let part = ["off", "on", "top", "bottom"].iter().position(|n| *n == w[1]).unwrap();
+                BARE.store(part as u8, std::sync::atomic::Ordering::Relaxed);
+            },
+            "pose" => {
+                let n = std::array::from_fn(|i| w[i + 2].parse().unwrap());
+                return Some(Request::Shift(w[1].parse().unwrap(), n));
+            }
             "mem" => {
                 let (now, most) = memory();
                 let time = ctx.input(|i| i.time);
@@ -248,11 +277,13 @@ impl Autopilot {
                     std::fs::File::create(path).unwrap().write_all(&out).unwrap();
                 });
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
-                self.wait = if w[0] == "shot" { 4 } else { 0 };
+                self.wait = if w[0] == "shot" { 4 } else { 1 };
             }
             "export3mf" => return Some(Request::Export { path: step[10..].into(), stl: false }),
             "exportstl" => return Some(Request::Export { path: step[10..].into(), stl: true }),
             "quit" => return Some(Request::Quit),
+            // As the button in the title bar does.
+            "close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             "idle" => {}
             other => panic!("unknown step {other}"),
         }

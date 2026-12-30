@@ -3,6 +3,7 @@
 use super::look::*;
 use super::*;
 use crate::view::{DrawPiece, Projector, Scene, SeamPaint, Vertex, vertex};
+use crate::walls::Walls;
 use eframe::egui::{FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use eframe::egui_glow;
 use glam::{DQuat, Vec3};
@@ -25,6 +26,11 @@ pub(super) fn line(out: &mut Vec<Vertex>, a: DVec3, b: DVec3, color: [f32; 4]) {
 
 /// The part of the window that no card covers.
 pub(super) fn clear_part(whole: Rect) -> Rect {
+    if bare() {
+        // Those parts are of a picture 9 wide and 16 tall.
+        let by = [0.0, 0.0, 7.0, -7.0][bare_part() as usize] / 18.0;
+        return whole.translate(egui::vec2(0.0, whole.height() * by));
+    }
     let mut clear = whole;
     clear.min.x += MARGIN + RAIL_WIDTH;
     clear.max.x -= MARGIN + CARD_WIDTH;
@@ -63,6 +69,14 @@ impl App {
         {
             return *pose;
         }
+        #[cfg(debug_assertions)]
+        if let Some(i) = self.project.pieces.iter().position(|p| p.id == piece.id)
+            && let Some([x, y, z, a, b, c]) = self.shifts.get(&i)
+        {
+            let turn = DQuat::from_euler(glam::EulerRot::ZXY, *a, *b, *c);
+            let middle = (piece.lo + piece.hi) / 2.0;
+            return (turn, middle - turn * middle + DVec3::new(*x, *y, *z));
+        }
         (DQuat::IDENTITY, self.offset(piece))
     }
 
@@ -100,30 +114,22 @@ impl App {
                 Panel::Key => {
                     (taken, used_click) = self.key_pointer(ui, &response, &projector, piece);
                 }
-                Panel::Colors | Panel::Export => {}
+                Panel::Export => {}
             }
         }
 
         if !taken {
             let shift = ui.input(|i| i.modifiers.shift) && !drawing;
-            let d = response.drag_delta();
             let turning = if drawing {
-                response.dragged_by(egui::PointerButton::Secondary) && !self.pen_down()
+                response.dragged_by(egui::PointerButton::Secondary)
             } else {
                 response.dragged()
             };
-            if response.dragged_by(egui::PointerButton::Middle) || (response.dragged() && shift) {
-                self.camera.pan(d.x, d.y, rect.height());
-            } else if turning {
-                self.camera.orbit(d.x, d.y);
-            }
+            let hit = |app: &Self, at: Pos2| app.shown_at(&projector, at);
+            self.drag_view(&response, &projector, (rect, clear), (turning, shift), hit);
         }
-        if response.contains_pointer() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-            if scroll != 0.0 {
-                self.camera.zoom(scroll);
-            }
-        }
+        let hit = |app: &Self, at: Pos2| app.shown_at(&projector, at);
+        self.scroll_view(ui.ctx(), &response, &projector, hit);
         let clicked = response
             .interact_pointer_pos()
             .filter(|_| (response.clicked() || response.double_clicked()) && !drawing && !used_click);
@@ -146,10 +152,16 @@ impl App {
                 }
             }
         }
-        projector = self.camera.projector(rect, clear);
-
         let target = self.selected().filter(|p| !p.dowel).cloned();
         let scene = self.scene(target.as_ref());
+        // Looking into an open cut is no mistake.
+        let shown = self.project.pieces.iter().filter(|p| p.visible && !scene.open);
+        let walls = shown.map(|p| {
+            let (turn, at) = self.pose(p);
+            (p.body.picker(), turn, at)
+        });
+        self.stay_outside(Walls(walls.collect()));
+        projector = self.camera.projector(rect, clear);
         let (renderer, eye) = (self.renderer.clone(), self.camera.eye());
         let matrix = projector.matrix;
         painter.add(egui::PaintCallback {
@@ -166,8 +178,11 @@ impl App {
                 Panel::Slice(Tool::Draw) => self.draw_line(&painter, &projector, piece),
                 Panel::Slice(_) => self.draw_lasso(&painter, &projector, piece),
                 Panel::Key => self.draw_keys(&painter, &projector, piece),
-                Panel::Colors | Panel::Export => {}
+                Panel::Export => {}
             }
+        }
+        if bare() {
+            return;
         }
         let hint = self.hint(drawing);
         let at = pos(clear.left() + 14.0, rect.bottom() - TRAY_HEIGHT - 8.0);
@@ -198,6 +213,16 @@ impl App {
 
     /// The visible piece under the pointer and the point on it, unmoved.
     pub(super) fn pick(&self, projector: &Projector, at: Pos2) -> Option<(u64, DVec3)> {
+        self.hit_at(projector, at).map(|(_, mark, point)| (mark, point))
+    }
+
+    /// The point under the pointer, where it is shown.
+    fn shown_at(&self, projector: &Projector, at: Pos2) -> Option<DVec3> {
+        let (from, to) = projector.ray(at);
+        self.hit_at(projector, at).map(|(t, ..)| from + (to - from) * t)
+    }
+
+    fn hit_at(&self, projector: &Projector, at: Pos2) -> Option<(f64, u64, DVec3)> {
         let (from, to) = projector.ray(at);
         let hit = |p: &Piece| {
             let (turn, o) = self.pose(p);
@@ -206,7 +231,7 @@ impl App {
             Some((hit.t, p.mark, hit.point))
         };
         let shown = self.project.pieces.iter().filter(|p| p.visible);
-        shown.filter_map(hit).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, m, p)| (m, p))
+        shown.filter_map(hit).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// Middle and half-size of the flat seam, and the handle positions: move,
@@ -383,7 +408,7 @@ impl App {
         let cutting: Vec<u64> = self.targets().filter(whole).map(|p| p.id).collect();
         let true_colors = self.true_colors && self.project.colored();
         // Ticked colors stand out by dimming the others on that object.
-        let dimmed: Vec<u64> = if self.panel == Panel::Colors && !self.picked.is_empty() {
+        let dimmed: Vec<u64> = if self.spots_ticked() {
             self.object().iter().map(|p| p.id).collect()
         } else {
             vec![]
@@ -509,6 +534,9 @@ impl App {
 
     /// The printer bed under the model, for scale.
     pub(super) fn add_bed(&self, lines: &mut Vec<Vertex>, around: Option<(DVec3, DVec3)>) {
+        if bare() {
+            return;
+        }
         let Some((lo, hi)) = around else { return };
         let corner =
             DVec3::new((lo.x + hi.x - self.bed.x) / 2.0, (lo.y + hi.y - self.bed.y) / 2.0, lo.z);

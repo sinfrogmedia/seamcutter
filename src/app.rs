@@ -1,19 +1,26 @@
 //! The window: the model fills it, with tools at the left, a card for the
 //! current one at the right and the pieces along the bottom.
 
+mod backup;
 mod bars;
 mod body;
 mod card;
 mod colors;
+mod cube;
 mod export;
+mod help;
+mod import;
 mod keys;
 mod lasso;
 mod look;
+mod names;
 mod paint;
 mod pen;
 mod piece;
 mod search;
+mod shelf;
 mod stage;
+mod steer;
 mod steps;
 mod updates;
 mod work;
@@ -21,8 +28,9 @@ mod work;
 use crate::view::{Camera, Renderer};
 use eframe::egui::{self, Align2, Color32, vec2};
 use glam::{DVec2, DVec3};
-use lasso::{FilmKey, FilmView, PlugKey, PlugView, TrailKey};
+use lasso::{FilmKey, FilmView, GhostKey, GhostView, PlugKey, PlugView, TrailKey};
 use look::{BAD, GOOD, MUTED};
+use names::{Naming, dressed};
 use body::Body;
 use paint::{After, PaintRoom, Section};
 use pen::Pen;
@@ -33,13 +41,14 @@ use seamcutter::key::Key;
 use seamcutter::painter::PaintJob;
 use seamcutter::project;
 use seamcutter::slicer::{self, Slicer};
+use seamcutter::stop::{self, Job};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use steps::{Around, Help};
 use updates::Updates;
-use work::{Done, Latest, Wake, spawn};
+use work::{Busy, Done, Latest, Wake, spawn};
 
 /// The most memory that states to go back to may take, in bytes.
 const UNDO_ROOM: usize = 1 << 30;
@@ -50,8 +59,8 @@ const OPEN_ROOM: usize = 400 << 20;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Panel {
     Slice(Tool),
+    /// Only for changing steps from before this tool was taken out.
     Key,
-    Colors,
     Export,
 }
 
@@ -90,10 +99,21 @@ pub struct App {
     /// Where the project was last saved.
     path: Option<PathBuf>,
     recent: Vec<PathBuf>,
+    /// The list of keys is open.
+    help: bool,
     confirm_close: bool,
+    /// Closing without saving, which was asked about.
+    leaving: bool,
     /// Opening something else would lose unsaved work.
     confirm_open: Option<PathBuf>,
+    /// Undoing would take off all paint at once.
+    confirm_paint: bool,
+    /// A model that waits for its colors to be chosen.
+    import: Option<Box<import::Import>>,
     editing: Option<Editing>,
+    shelf: shelf::Shelf,
+    backup: backup::Backup,
+    logo: egui::TextureHandle,
 
     section: Section,
     paint: PaintRoom,
@@ -114,6 +134,9 @@ pub struct App {
     around: Latest<Vec<u64>, Around>,
     trail: Latest<TrailKey, Loop>,
     film: Latest<FilmKey, FilmView>,
+    ghost: Latest<GhostKey, GhostView>,
+    /// The piece whose name is being typed.
+    naming: Option<Naming>,
     plug_view: Latest<PlugKey, PlugView>,
     key_checks: Latest<(Vec<u64>, Vec<Key>), Vec<Option<String>>>,
     /// Colors being split ahead of the cut that will need them.
@@ -124,12 +147,16 @@ pub struct App {
     ways: export::Ways,
 
     done: (Sender<Done>, Receiver<Done>),
-    busy: Option<String>,
+    busy: Option<Busy>,
+    /// The job that finds the solids of colors ahead of time.
+    ahead: Arc<Job>,
     toast: Option<Toast>,
     warnings: Vec<String>,
     updates: Updates,
 
     camera: Camera,
+    grip: steer::Grip,
+    cube: cube::Cube,
     /// How far the pieces are pulled away from each other for viewing.
     apart: f64,
     bed: DVec3,
@@ -141,11 +168,16 @@ pub struct App {
     slicers: Vec<Slicer>,
     /// Other ways up, picked by hand for some objects.
     turns: Vec<(u64, usize)>,
+    /// How the plate was before, to go back to, and after that.
+    plate_undo: [Vec<export::Laid>; 2],
     /// Showing filament colors instead of one color for each piece.
     true_colors: bool,
     /// Where the window was when it last had a usable size, as eframe saves it.
     window_place: Option<String>,
     renderer: Arc<Mutex<Renderer>>,
+    /// Where recordings show some of the pieces.
+    #[cfg(debug_assertions)]
+    shifts: std::collections::HashMap<usize, [f64; 6]>,
     #[cfg(debug_assertions)]
     autopilot: Option<crate::autopilot::Autopilot>,
 }
@@ -163,6 +195,16 @@ impl App {
             })
             .map_or(DVec3::splat(256.0), DVec3::from_array);
         let recent = stored("recent").unwrap_or_default();
+        let folders = match stored("folders") {
+            Some(list) => list.lines().map(PathBuf::from).collect(),
+            // Projects saved with an older version.
+            None => {
+                let mut list: Vec<_> = recent.lines().filter_map(|f| PathBuf::from(f).parent().map(PathBuf::from)).collect();
+                let mut seen = std::collections::HashSet::new();
+                list.retain(|f| seen.insert(f.clone()));
+                list
+            }
+        };
         let mut app = Self {
             project: Project::default(),
             setup: Setup::default(),
@@ -172,9 +214,16 @@ impl App {
             saved: 0,
             path: None,
             recent: recent.lines().map(PathBuf::from).collect(),
+            help: false,
             confirm_close: false,
+            leaving: false,
             confirm_open: None,
+            confirm_paint: false,
+            import: None,
             editing: None,
+            shelf: shelf::Shelf::new(folders),
+            backup: backup::Backup::new(&cc.egui_ctx),
+            logo: look::logo(&cc.egui_ctx),
             section: Section::Cut,
             paint: PaintRoom::new(),
             panel: Panel::Slice(Tool::Flat),
@@ -189,6 +238,8 @@ impl App {
             around: Latest::new(),
             trail: Latest::new(),
             film: Latest::new(),
+            ghost: Latest::new(),
+            naming: None,
             plug_view: Latest::new(),
             key_checks: Latest::new(),
             splits: Latest::new(),
@@ -197,19 +248,25 @@ impl App {
             ways: Default::default(),
             done: channel(),
             busy: None,
+            ahead: Default::default(),
             toast: None,
             warnings: vec![],
             updates: Updates::new(&cc.egui_ctx, stored("updates").is_none_or(|s| s != "off")),
             camera: Camera::default(),
+            grip: Default::default(),
+            cube: Default::default(),
             apart: 0.0,
             bed,
             keep_place: false,
             turn_best: stored("turn").is_none_or(|s| s != "off"),
             slicers: slicers(stored("slicer")),
             turns: vec![],
+            plate_undo: Default::default(),
             true_colors: true,
             window_place: stored("window").filter(|w| usable(w)),
             renderer: Arc::new(Mutex::new(renderer)),
+            #[cfg(debug_assertions)]
+            shifts: Default::default(),
             #[cfg(debug_assertions)]
             autopilot: crate::autopilot::Autopilot::from_env(),
         };
@@ -220,6 +277,11 @@ impl App {
         }
         if let Some(path) = file {
             app.open(&cc.egui_ctx, path);
+        } else if !app.shelf.folders.is_empty() {
+            app.shelf.show(&cc.egui_ctx);
+        } else if let Some(folder) = seamcutter::setup::projects() {
+            // Known from the first start on, but an empty screen helps nobody.
+            app.shelf.folders.push(folder);
         }
         Ok(app)
     }
@@ -241,21 +303,53 @@ impl App {
         label: &str,
         work: impl FnOnce() -> Result<Done, String> + Send + 'static,
     ) {
+        self.start_job(ctx, label, true, work);
+    }
+
+    /// The same for what has to be finished once it has begun.
+    fn start_sure(
+        &mut self,
+        ctx: &egui::Context,
+        label: &str,
+        work: impl FnOnce() -> Result<Done, String> + Send + 'static,
+    ) {
+        self.start_job(ctx, label, false, work);
+    }
+
+    fn start_job(
+        &mut self,
+        ctx: &egui::Context,
+        label: &str,
+        can_stop: bool,
+        work: impl FnOnce() -> Result<Done, String> + Send + 'static,
+    ) {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(label.to_owned());
+        let job = Arc::new(Job::default());
+        self.busy = Some(Busy {
+            label: label.to_owned(),
+            job: job.clone(),
+            since: std::time::Instant::now(),
+            can_stop,
+        });
         self.toast = None;
         self.warnings.clear();
         let (sender, ctx) = (self.done.0.clone(), ctx.clone());
         spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-            let done = match result {
-                Ok(Ok(done)) => {
+            let work = || {
+                stop::run(&job, || {
+                    let done = stop::within(0.0, 0.9, work)?;
+                    stop::check(0.9);
                     // The window never waits for a shape.
                     body::prepare(done.pieces());
-                    done
-                }
+                    Ok(done)
+                })
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let done = match result {
+                _ if job.stopped() => Done::Stopped,
+                Ok(Ok(done)) => done,
                 Ok(Err(message)) => Done::Failed(message),
                 Err(_) => Done::Failed("That didn't work: the shape was too complex.".into()),
             };
@@ -265,6 +359,9 @@ impl App {
     }
 
     fn unsaved(&self) -> bool {
+        if self.leaving {
+            return false;
+        }
         // While a step is changed, the state before that counts.
         let now = self.editing.as_ref().map_or(&self.project, |e| &e.back.0);
         // Without any steps there is nothing to lose, unless a project file
@@ -291,6 +388,9 @@ impl App {
         self.recent.truncate(6);
         let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let saved = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(project::EXTENSION));
+        if saved {
+            self.shelf.learn(&path);
+        }
         self.start(ctx, "Opening…", move || {
             if saved { export::resume(&path) } else { steps::load(&path, title) }
         });
@@ -311,6 +411,9 @@ impl App {
         mut project: Project,
         painted: Option<(Vec<u64>, PaintJob)>,
     ) {
+        if matches!(action, Action::SplitColors | Action::SeparateColors(_)) {
+            self.forget_parts();
+        }
         let setup = self.setup.clone();
         let (uid, later) = match &self.editing {
             Some(e) => (e.uid, e.later.clone()),
@@ -324,14 +427,17 @@ impl App {
             _ => vec![],
         };
         let help = Help {
-            filaments: project.filaments.clone(),
+            names: project.filament_names(),
             known: self.around.last().map(|(_, a)| a.clone()),
             painted,
         };
         self.start(ctx, busy, move || {
             old.into_iter().for_each(|p| p.body.settle());
             let before = Arc::new(std::mem::take(&mut project.pieces));
-            let out = steps::perform(&action, &setup, &before, uid, &help)?;
+            let share = 1.0 / (1 + later.len()) as f32;
+            let out = stop::within(0.0, share, || {
+                steps::perform(&action, &setup, &before, uid, &help)
+            })?;
             let label = describe(&action, &setup);
             project.steps.push(Step { uid, label, action, setup, before });
             let (mut message, mut warnings) = (out.message, out.warnings);
@@ -340,7 +446,8 @@ impl App {
             if !later.is_empty() {
                 let count = later.len();
                 let pieces = std::mem::take(&mut project.pieces);
-                let (pieces, done, more, last) = steps::replay(pieces, &later, &help);
+                let (pieces, done, more, last) =
+                    stop::within(share, 1.0, || steps::replay(pieces, &later, &help));
                 project.pieces = pieces;
                 message = format!("Changed it and did {} of {count} later steps again.", done.len());
                 project.steps.extend(done);
@@ -387,10 +494,11 @@ impl App {
                     self.path = None;
                     let parts = if count == 1 { "".into() } else { format!(" ({count} parts)") };
                     self.say(ctx, format!("Opened {title}{parts}."), MUTED);
-                    self.fresh(Project { title, pieces, filaments, steps: vec![], version });
+                    self.fresh(Project { title, pieces, filaments, version, ..Project::default() });
                     self.warnings = notes;
                     self.center_seam();
                 }
+                Done::Asks(import) => self.import = Some(Box::new(import.fit(self.bed))),
                 Done::Resumed { project, setup, path } => {
                     self.saved = project.version;
                     self.say(ctx, format!("Opened {}.", project.title), MUTED);
@@ -398,8 +506,15 @@ impl App {
                     self.path = Some(path);
                     self.fresh(project);
                 }
+                Done::Recovered { project, setup, home, file, warnings } => {
+                    self.recovered(ctx, (project, setup), home, file, warnings);
+                }
                 Done::Changed { mut project, message, warnings, whole, select } => {
                     project.version = next_id();
+                    // Renamed, hidden or given another color while it worked.
+                    keep_looks(&mut project.pieces, &self.project.pieces);
+                    project.filaments.clone_from(&self.project.filaments);
+                    project.order.clone_from(&self.project.order);
                     let edited = self.editing.is_some();
                     let back = match self.editing.take() {
                         Some(editing) => {
@@ -411,6 +526,7 @@ impl App {
                     };
                     self.remember(back);
                     self.project = project;
+                    self.picked.clear();
                     self.setup.used(whole);
                     // Keys go on a seam, so the next one comes first.
                     if self.panel == Panel::Key {
@@ -437,8 +553,12 @@ impl App {
                     if let Some(path) = path {
                         self.project.title =
                             path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        if let Some(editing) = &mut self.editing {
+                            editing.back.0.title.clone_from(&self.project.title);
+                        }
                         self.recent.retain(|p| *p != path);
                         self.recent.insert(0, path.clone());
+                        self.shelf.learn(&path);
                         self.path = Some(path);
                     }
                     self.say(ctx, message, GOOD);
@@ -449,6 +569,7 @@ impl App {
                     Wake::Leave(after) => self.leave_painter(ctx, after),
                 },
                 Done::Failed(message) => self.say(ctx, message, BAD),
+                Done::Stopped => self.say(ctx, "Stopped. Nothing was changed.", MUTED),
             }
         }
         self.previews.receive();
@@ -456,22 +577,27 @@ impl App {
         self.around.receive();
         self.trail.receive();
         self.film.receive();
+        self.ghost.receive();
         self.plug_view.receive();
         self.key_checks.receive();
         self.splits.receive();
         self.plate.receive();
         self.search.receive();
         self.paint.receive();
+        self.shelf.receive();
     }
 
     /// Shows a project that was just opened.
     fn fresh(&mut self, project: Project) {
         self.project = project;
+        self.backup.new_project();
+        self.shelf.close();
         self.paint.new_model();
         self.undo.clear();
         self.redo.clear();
         self.editing = None;
         self.turns.clear();
+        self.plate_undo = Default::default();
         self.apart = 0.0;
         self.forget_marks();
         self.around.forget();
@@ -514,6 +640,7 @@ impl App {
         if self.busy.is_none() {
             self.paint.tidy(&self.project.pieces);
         }
+        self.leave_old_tools();
         self.refresh_lasso(ctx);
         self.refresh_mirror(ctx);
         self.refresh_keys(ctx);
@@ -531,28 +658,77 @@ impl App {
         self.previews.ask(ctx, &key, move || cut::preview(&body.solid(), &k.shape, &k.joint, None));
     }
 
+    /// Plug-in pieces and keys are only there to change steps that have them.
+    fn leave_old_tools(&mut self) {
+        let old = self.setup.tool == Tool::Plug || self.setup.keyed || self.panel == Panel::Key;
+        if self.editing.is_some() || self.busy.is_some() {
+            return;
+        }
+        // The same goes for slicing the other side.
+        self.setup.mirrored = false;
+        if !old {
+            return;
+        }
+        if self.setup.tool == Tool::Plug {
+            self.setup.tool = Tool::Around;
+        }
+        self.setup.keyed = false;
+        self.setup.keys.clear();
+        self.chosen_key = None;
+        if matches!(self.panel, Panel::Slice(_) | Panel::Key) {
+            self.panel = Panel::Slice(self.setup.tool);
+        }
+    }
+
     /// Starts on the slow part of a cut by color once it is clear that one is
     /// wanted, so that it is mostly done by the time of the click.
     fn split_ahead(&mut self, ctx: &egui::Context) {
+        let spots = self.every_spot();
+        // One after the other, as both take a lot of memory.
+        if spots && (self.around.busy() || self.search.known.busy()) {
+            return;
+        }
         let wanted = match self.panel {
+            _ if spots => !self.picked.is_empty(),
             Panel::Slice(_) => self.setup.cuts_colors(&self.project.pieces),
-            Panel::Colors => !self.picked.is_empty(),
             _ => false,
         };
+        if !wanted && self.busy.is_none() && self.splits.busy() {
+            // It takes a lot of memory, so not for nothing.
+            self.ahead.stop();
+        }
+        if self.ahead.stopped() && !self.splits.busy() {
+            // What the user stopped doesn't begin again by itself.
+            if !wanted {
+                self.splits.forget();
+            }
+            self.ahead = Default::default();
+        }
         if !wanted || self.busy.is_some() || ctx.input(|i| i.pointer.any_down()) {
             return;
         }
         let mut set = self.object();
-        if self.panel != Panel::Colors {
+        if !spots {
             set.retain(|p| p.visible);
         }
         if !set.iter().any(Piece::painted) {
             return;
         }
         let depth = self.setup.paint_depth;
+        let job = self.ahead.clone();
         self.splits.ask(ctx, &steps::split_key(&set, depth), move || {
-            steps::split_colors(&set, depth);
+            stop::run(&job, || drop(steps::split_colors(&set, depth)));
         });
+    }
+
+    /// Stops what everything waits for.
+    fn stop(&mut self) {
+        if let Some(busy) = self.busy.as_ref().filter(|b| b.can_stop) {
+            busy.job.stop();
+            if self.splits.busy() {
+                self.ahead.stop();
+            }
+        }
     }
 
     fn current_preview(&self) -> Option<Arc<Preview>> {
@@ -568,7 +744,12 @@ impl App {
         if pieces.iter().all(|p| p.body.is_ready()) {
             return false;
         }
+        // Those on screen only have to be shown until then.
+        let old: Vec<Piece> = self.project.pieces.clone();
         self.start(ctx, "Getting it back…", move || {
+            let stays = |p: &Piece| pieces.iter().any(|n| Arc::ptr_eq(&n.body, &p.body));
+            old.iter().filter(|p| !stays(p)).for_each(|p| p.body.settle());
+            drop(old);
             body::prepare(&pieces);
             Ok(Done::Awake(then))
         });
@@ -586,6 +767,7 @@ impl App {
         self.around.keep(|k| all(k));
         self.trail.keep(|k| all(&k.0));
         self.film.keep(|k| all(&k.0));
+        self.ghost.keep(|k| all(&k.0));
         self.plug_view.keep(|k| all(&k.0));
         self.previews.keep(|k| now.contains(&k.piece));
         self.key_checks.keep(|k| all(&k.0));
@@ -659,13 +841,26 @@ impl App {
             }
             return;
         }
+        if self.panel == Panel::Export {
+            // The model isn't changed there, so it isn't what is meant.
+            self.plate_step(ctx, back);
+            return;
+        }
+        if back && self.takes_paint() && !self.confirm_paint {
+            self.confirm_paint = true;
+            return;
+        }
         let from = if back { &mut self.undo } else { &mut self.redo };
         let pieces = from.last().map(|s| s.0.pieces.clone()).unwrap_or_default();
         if self.wake(ctx, pieces, Wake::Step(back)) {
             return;
         }
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((project, setup)) = from.pop() else { return };
+        let Some((mut project, setup)) = from.pop() else { return };
+        // It may have been saved under another name since.
+        project.title.clone_from(&self.project.title);
+        // Sorting the colors is no step, so it stays.
+        project.reorder(self.project.order.clone());
         let now = (std::mem::replace(&mut self.project, project), self.setup.clone());
         if back { self.redo.push(now) } else { self.undo.push(now) }
         // The seam comes back too, to adjust it and slice again.
@@ -673,7 +868,24 @@ impl App {
         self.forget_marks();
         self.warnings.clear();
         self.show_tool();
-        self.say(ctx, if back { "Undone." } else { "Redone." }, MUTED);
+        let paint = std::mem::take(&mut self.confirm_paint) && back;
+        let text = match back {
+            true if paint => "Your painting is off. Ctrl+Y puts it back, until you change something else.",
+            true => "Undone.",
+            false => "Redone.",
+        };
+        self.say(ctx, text, MUTED);
+    }
+
+    /// Whether one step back would take off what was painted.
+    fn takes_paint(&self) -> bool {
+        let ops = |p: &Project| match p.steps.last().map(|s| (&s.action, s.uid)) {
+            Some((Action::Paint(ops), uid)) => Some((uid, ops.len())),
+            _ => None,
+        };
+        let now = ops(&self.project);
+        // Giving up a change to an earlier step leaves the last one as it is.
+        now.is_some() && self.undo.last().is_some_and(|(before, _)| ops(before) != now)
     }
 
     /// Goes back to just before a step, with its settings, to change it.
@@ -703,8 +915,13 @@ impl App {
         } else if step.action == Action::Slice {
             self.show_tool();
         } else {
-            self.panel = Panel::Colors;
-            self.pen = None;
+            self.setup.tool = Tool::Around;
+            self.setup.around.clear();
+            self.setup.around.way = Way::Sort;
+            self.setup.sorted.clear();
+            self.search.each_spot = true;
+            self.search.fold = Some(true);
+            self.show_tool();
         }
         if let Action::SeparateColors(groups) = &step.action {
             self.picked = groups.first().map_or(vec![], |g| g.1.clone());
@@ -713,7 +930,9 @@ impl App {
 
     fn stop_editing(&mut self) {
         if let Some(editing) = self.editing.take() {
+            let order = std::mem::take(&mut self.project.order);
             (self.project, self.setup) = editing.back;
+            self.project.reorder(order);
             self.paint.clear();
             self.forget_marks();
             self.show_tool();
@@ -724,7 +943,7 @@ impl App {
     fn remove_step(&mut self, ctx: &egui::Context, index: usize) {
         self.stop_editing();
         let mut project = self.project.clone();
-        let help = Help { filaments: project.filaments.clone(), known: None, painted: None };
+        let help = Help { names: project.filament_names(), known: None, painted: None };
         let looks = project.pieces.clone();
         self.start(ctx, "Doing the later steps again…", move || {
             let later = project.steps.split_off(index);
@@ -820,6 +1039,26 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
         }
+        if self.confirm_paint && self.busy.is_none() {
+            let (mut keep, mut take) = (false, false);
+            let modal = egui::Modal::new(egui::Id::unique("take paint")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                look::title(ui, "Take off your painting?");
+                look::note(ui, "The last thing you did was painting, so this undoes all of it at \
+                                once. To take back single strokes, go to the Seam Painter first.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    keep = look::button(ui, "Keep my painting", true).clicked();
+                    take = look::button(ui, "Take it off", true).clicked();
+                });
+            });
+            if take {
+                self.step(ctx, true);
+            } else if keep || modal.should_close() {
+                self.confirm_paint = false;
+            }
+            return;
+        }
         if !self.confirm_close && self.confirm_open.is_none() {
             return;
         }
@@ -828,7 +1067,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::unique("lose work")).show(ctx, |ui| {
             ui.set_width(360.0);
             look::title(ui, if closing { "Close without saving?" } else { "Open another model?" });
-            look::note(ui, "Your work hasn't been exported or saved, and will be lost.");
+            look::note(ui, "Your work hasn't been saved as a project, and will be lost.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 stay = look::button(ui, "Keep working", true).clicked();
@@ -838,7 +1077,7 @@ impl App {
         });
         if go {
             if closing {
-                self.saved = self.editing.as_ref().map_or(&self.project, |e| &e.back.0).version;
+                self.leaving = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if let Some(path) = self.confirm_open.take() {
                 self.open(ctx, path);
@@ -852,13 +1091,26 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         use egui::{Key, KeyboardShortcut, Modifiers};
-        if ctx.egui_wants_keyboard_input() || self.confirm_close || self.confirm_open.is_some() {
+        if self.confirm_close || self.confirm_open.is_some() || self.confirm_paint || self.import.is_some() || self.backup.asks() {
+            self.help = false;
+            return;
+        }
+        if self.help_keys(ctx) || ctx.egui_wants_keyboard_input() {
             return;
         }
         let pressed = |key, extra| {
             let shortcut = KeyboardShortcut::new(Modifiers::COMMAND | extra, key);
             ctx.input_mut(|i| i.consume_shortcut(&shortcut))
         };
+        if self.shelf.open {
+            if pressed(Key::O, Modifiers::NONE) {
+                self.pick_file(ctx, frame);
+            }
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Home)) {
+            self.show_all();
+        }
         if pressed(Key::Y, Modifiers::NONE) || pressed(Key::Z, Modifiers::SHIFT) {
             self.step(ctx, false);
         }
@@ -888,6 +1140,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
         self.refresh(&ctx);
+        self.keep_backup(&ctx);
         self.shortcuts(&ctx, frame);
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().next().map(|f| f.path().to_owned()));
         if let Some(path) = dropped {
@@ -898,13 +1151,17 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             whole = ui.max_rect();
             match self.section {
+                _ if self.shelf.open => self.shelf_screen(ui, frame),
                 Section::Paint => self.paint_stage(ui),
                 Section::Cut => self.stage(ui),
             }
         });
-        if self.project.pieces.is_empty() {
+        if self.shelf.open {
+            self.sections(&ctx, whole);
+            self.version(&ctx, whole);
+        } else if self.project.pieces.is_empty() {
             self.welcome(&ctx, frame, whole);
-        } else {
+        } else if !look::bare() {
             self.top_bar(&ctx, frame, whole);
             self.sections(&ctx, whole);
             if self.section == Section::Paint {
@@ -916,11 +1173,19 @@ impl eframe::App for App {
                 self.tool_card(&ctx, frame, whole);
             }
         }
+        if !self.shelf.open && !self.project.pieces.is_empty() && !look::bare() {
+            self.cube(&ctx, whole);
+        }
         self.after_painting(&ctx, frame);
-        self.messages(&ctx, whole);
+        if !look::bare() {
+            self.messages(&ctx, whole);
+        }
+        self.import_window(&ctx);
+        self.help_window(&ctx);
         self.questions(&ctx);
+        self.lost_window(&ctx);
         #[cfg(debug_assertions)]
-        if let Some(autopilot) = &self.autopilot {
+        if let Some(autopilot) = self.autopilot.as_ref().filter(|_| !look::bare()) {
             autopilot.draw_pointer(&ctx);
         }
     }
@@ -932,23 +1197,31 @@ impl eframe::App for App {
             || self.previews.busy()
             || self.trail.busy()
             || self.film.busy()
+            || self.ghost.busy()
             || self.plug_view.busy()
             || self.key_checks.busy()
             || self.splits.busy()
             || self.search.busy()
             || self.paint.busy()
             || self.packing.busy()
-            || self.plate.busy();
+            || self.plate.busy()
+            || self.shelf.busy();
         let busy = self.busy.is_some() || waits;
         let request = self.autopilot.as_mut().and_then(|a| a.step(ctx, input, busy));
         match request {
             Some(Request::Export { path, stl }) => self.export_to(ctx, path, stl),
             Some(Request::Open(path)) => self.open(ctx, path),
+            Some(Request::Save(path)) if path.extension().is_some_and(|e| e == "3mf") => {
+                self.export_to(ctx, path, false);
+            }
             Some(Request::Save(path)) => self.save_to(ctx, path),
             Some(Request::Print) => self.print_state(),
             Some(Request::Look([x, y, z, yaw, pitch, distance])) => {
                 let target = glam::Vec3::new(x, y, z);
                 self.camera = Camera { target, distance, yaw, pitch, flat: false };
+            }
+            Some(Request::Shift(piece, by)) => {
+                self.shifts.insert(piece, by);
             }
             Some(Request::Filaments(list)) => self.set_filaments(list),
             Some(Request::Paint(ops)) => self.paint.paint(ops),
@@ -971,6 +1244,8 @@ impl eframe::App for App {
         }
         let recent: Vec<_> = self.recent.iter().map(|p| p.to_string_lossy()).collect();
         storage.set_string("recent", recent.join("\n"));
+        let folders: Vec<_> = self.shelf.folders.iter().map(|p| p.to_string_lossy()).collect();
+        storage.set_string("folders", folders.join("\n"));
         // eframe has just noted the window's place. While minimized that is a
         // tiny window, so put the last good one back.
         match storage.get_string("window").filter(|w| usable(w)) {
@@ -984,6 +1259,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.backup.end();
         if let (Some(gl), Ok(mut renderer)) = (gl, self.renderer.lock()) {
             renderer.destroy(gl);
         }
@@ -1040,7 +1316,7 @@ fn describe(action: &Action, setup: &Setup) -> String {
         Action::Slice => match setup.tool {
             Tool::Flat => "Flat cut",
             Tool::Draw => "Drawn cut",
-            Tool::Around => "Cut around",
+            Tool::Around => "Detached",
             Tool::Plug => {
                 return format!("Plug-in piece, {:.1} mm deep{both}", setup.plug.depth);
             }

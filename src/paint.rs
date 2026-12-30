@@ -6,10 +6,14 @@
 
 use crate::mesh::{Lists, Mesh};
 use crate::pick::Picker;
+use crate::stop;
+use crate::thin::thin;
 use glam::DVec3;
 use manifold_rust::manifold::Manifold;
-use manifold_rust::types::{OpType, WindingRule};
+use manifold_rust::types::{Error, OpType, WindingRule};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Highest filament number that paint can hold.
 pub const MOST: u8 = 63;
@@ -159,11 +163,54 @@ pub struct Colored {
 /// Turns parts into one solid for each filament, largest first. Paint goes
 /// `depth` into the model, or halfway where it is thinner than that.
 pub fn split(parts: &[Colored], depth: f64) -> Vec<(u8, Manifold)> {
+    split_meshes(parts.iter().map(|p| (Arc::new(Mesh::from_solid(&p.solid)), p.own)).collect(), depth)
+}
+
+/// Cuts through more triangles than this take several times the memory of the
+/// model, so anything too fine to print is left out.
+pub(crate) const LARGE: usize = 1_200_000;
+/// How far off that may be. Printers can't do a tenth of a line's width.
+const UNSEEN: f64 = 0.01;
+/// What is below the paint needs no more triangles than this to follow it.
+const ENOUGH: usize = 300_000;
+
+/// With less detail, if there is too much. It has to make a good solid.
+fn lighter(mesh: &Mesh, far: f64, most: usize) -> Option<Mesh> {
+    if mesh.tris.len() <= most {
+        return None;
+    }
+    let less = thin(mesh, far, most);
+    let solid = solid_of(less.clone());
+    (solid.status() == Error::NoError && !solid.is_empty()).then_some(less)
+}
+
+/// Does something with each item, side by side unless that takes too much
+/// memory.
+fn each<T: Send, R: Send>(items: Vec<T>, large: bool, job: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if large {
+        let count = items.len() as f32;
+        let one = |(i, item)| stop::within(i as f32 / count, (i + 1) as f32 / count, || job(item));
+        return items.into_iter().enumerate().map(one).collect();
+    }
+    let place = stop::here();
+    std::thread::scope(|s| {
+        let (job, place) = (&job, &place);
+        let jobs: Vec<_> =
+            items.into_iter().map(|i| s.spawn(move || stop::at(place, || job(i)))).collect();
+        let end = |j: std::thread::ScopedJoinHandle<R>| {
+            j.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        };
+        jobs.into_iter().map(end).collect()
+    })
+}
+
+/// The same for the meshes of solids and the filaments of what isn't painted.
+pub fn split_meshes(parts: Vec<(Arc<Mesh>, u8)>, depth: f64) -> Vec<(u8, Manifold)> {
+    let large = parts.iter().map(|p| p.0.tris.len()).sum::<usize>() > LARGE;
     let mut found: Vec<(u8, Vec<Manifold>)> = Vec::new();
     // Parts don't affect each other, so they are worked out side by side.
-    let split: Vec<Vec<(u8, Manifold)>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = parts.iter().map(|p| s.spawn(move || split_part(p, depth))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    let split = stop::within(0.0, 0.9, || {
+        each(parts, large, |(mesh, own)| split_part(mesh, own, depth))
     });
     for (filament, solid) in split.into_iter().flatten().filter(|(_, s)| !s.is_empty()) {
         match found.iter_mut().find(|(f, _)| *f == filament) {
@@ -171,13 +218,13 @@ pub fn split(parts: &[Colored], depth: f64) -> Vec<(u8, Manifold)> {
             None => found.push((filament, vec![solid])),
         }
     }
-    let mut out: Vec<(u8, Manifold)> = std::thread::scope(|s| {
-        let jobs: Vec<_> = found
-            .into_iter()
-            .map(|(f, list)| s.spawn(move || (f, tidy(&Manifold::batch_boolean(&list, OpType::Add)))))
-            .collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
-    });
+    let finish = |(f, mut list): (u8, Vec<Manifold>)| {
+        stop::check(0.0);
+        let whole = if list.len() == 1 { list.remove(0) } else { Manifold::batch_boolean(&list, OpType::Add) };
+        drop(list);
+        (f, tidy(whole))
+    };
+    let mut out = stop::within(0.9, 1.0, || each(found, large, finish));
     out.sort_by(|a, b| b.1.volume().total_cmp(&a.1.volume()));
     out.retain(|(_, s)| !s.is_empty());
     out
@@ -190,8 +237,9 @@ const SPECK: f64 = 1.0;
 const CRUMB: f64 = 0.5;
 
 /// Drops crumbs, and paint that a piece of a single color doesn't need.
-fn tidy(solid: &Manifold) -> Manifold {
-    let mut mesh = Mesh::from_solid(solid);
+fn tidy(solid: Manifold) -> Manifold {
+    let mut mesh = Mesh::from_solid(&solid);
+    drop(solid);
     mesh.paint.clear();
     // Splitting leaves many tiny faces that add nothing but size. Removing
     // them can pinch off new crumbs.
@@ -262,13 +310,21 @@ pub(crate) fn solid_of(mesh: Mesh) -> Manifold {
     if mesh.tris.is_empty() { Manifold::empty() } else { Manifold::from_mesh_gl64(&mesh.to_gl()) }
 }
 
-fn split_part(part: &Colored, depth: f64) -> Vec<(u8, Manifold)> {
+fn split_part(whole: Arc<Mesh>, own: u8, depth: f64) -> Vec<(u8, Manifold)> {
+    /// Starting just outside keeps the two surfaces from coinciding.
+    const ABOVE: f64 = 0.02;
+    /// How closely the paint is followed on models with much detail.
+    const FINE: f64 = 0.02;
+    let whole = lighter(&whole, UNSEEN, LARGE).map_or(whole, Arc::new);
     // The layers below the paint need points often enough to follow its shape.
-    let b = part.solid.bounding_box();
-    let size = (crate::mesh::dv(b.max) - crate::mesh::dv(b.min)).max_element();
-    let mut mesh = Mesh::from_solid(&part.solid.refine_to_length(depth.max(size / 150.0)));
-    mesh.paint.iter_mut().filter(|p| **p == 0).for_each(|p| *p = part.own);
-    mesh.paint.resize(mesh.tris.len(), part.own);
+    let (lo, hi) = whole.bounds();
+    let long = depth.max((hi - lo).max_element() / 150.0);
+    let less = if whole.tris.len() > ENOUGH * 2 { lighter(&whole, FINE, ENOUGH) } else { None };
+    let above = if less.is_some() { ABOVE + FINE * 3.0 } else { ABOVE };
+    let less = less.unwrap_or_else(|| Mesh::clone(&whole));
+    let mut mesh = Mesh::from_solid(&solid_of(less).refine_to_length(long));
+    mesh.paint.iter_mut().filter(|p| **p == 0).for_each(|p| *p = own);
+    mesh.paint.resize(mesh.tris.len(), own);
     clean(&mut mesh, SPECK);
     let mut areas: Vec<(u8, f64)> = Vec::new();
     for (i, &p) in mesh.paint.iter().enumerate() {
@@ -281,25 +337,30 @@ fn split_part(part: &Colored, depth: f64) -> Vec<(u8, Manifold)> {
     // would lose to large ones, so they are taken from it first.
     areas.sort_by(|a, b| a.1.total_cmp(&b.1));
     let Some((bulk, _)) = areas.pop() else { return vec![] };
-    let mut rest = part.solid.clone();
+    let whole = move || solid_of(Arc::unwrap_or_clone(whole));
     if areas.is_empty() {
-        return vec![(bulk, rest)];
+        return vec![(bulk, whole())];
     }
     let normals = smooth_normals(&mesh);
     let depths = depths(&mesh, &normals, |p| p != bulk, depth);
-    let layer = |f| under(&mesh, &normals, &depths, |p| p == f);
-    let layers: Vec<(u8, Manifold)> = std::thread::scope(|s| {
-        let layer = &layer;
-        let jobs: Vec<_> = areas.iter().map(|&(f, _)| (f, s.spawn(move || layer(f)))).collect();
-        jobs.into_iter().map(|(f, j)| (f, j.join().unwrap())).collect()
+    stop::check(0.12);
+    let (made, count) = (AtomicUsize::new(0), areas.len() as f32);
+    let layers = each(areas, false, |(f, _)| {
+        let layer = under(&mesh, &normals, &depths, above, |p| p == f);
+        let made = made.fetch_add(1, Ordering::Relaxed) + 1;
+        stop::check(0.12 + 0.38 * made as f32 / count);
+        (f, layer)
     });
+    drop((mesh, normals, depths));
+    let mut rest = whole();
     let mut out = Vec::new();
-    for (filament, layer) in layers {
-        let layer = sifted(rest.intersection(&layer)).0;
+    for (i, (filament, layer)) in layers.into_iter().enumerate() {
+        stop::check(0.55 + 0.45 * i as f32 / count);
+        let layer = sifted(stop::boolean(&rest, &layer, OpType::Intersect)).0;
         if layer.is_empty() {
             continue;
         }
-        let (left, bits) = sifted(rest.difference(&layer));
+        let (left, bits) = sifted(stop::boolean(&rest, &layer, OpType::Subtract));
         if left.is_empty() {
             continue;
         }
@@ -423,9 +484,13 @@ fn depths(mesh: &Mesh, normals: &[DVec3], wanted: impl Fn(u8) -> bool, depth: f6
 }
 
 /// The space below the faces whose paint is `chosen`.
-fn under(mesh: &Mesh, normals: &[DVec3], depths: &[f64], chosen: impl Fn(u8) -> bool) -> Manifold {
-    // Starting just outside keeps the two surfaces from coinciding.
-    const ABOVE: f64 = 0.02;
+fn under(
+    mesh: &Mesh,
+    normals: &[DVec3],
+    depths: &[f64],
+    above: f64,
+    chosen: impl Fn(u8) -> bool,
+) -> Manifold {
     let picked = mesh.tris.iter().zip(&mesh.paint).filter(|(_, p)| chosen(**p));
     let faces: Vec<[u32; 3]> = picked.map(|(t, _)| *t).collect();
     if faces.is_empty() {
@@ -436,7 +501,7 @@ fn under(mesh: &Mesh, normals: &[DVec3], depths: &[f64], chosen: impl Fn(u8) -> 
     for &i in faces.iter().flatten() {
         index.entry(i).or_insert_with(|| {
             let (at, normal) = (mesh.verts[i as usize], normals[i as usize]);
-            verts.push(at + normal * ABOVE);
+            verts.push(at + normal * above);
             verts.push(at - normal * depths[i as usize]);
             verts.len() as u32 - 2
         });
@@ -457,5 +522,5 @@ fn under(mesh: &Mesh, normals: &[DVec3], depths: &[f64], chosen: impl Fn(u8) -> 
         }
     }
     let shell = Mesh { verts, tris, ..Default::default() };
-    Manifold::from_mesh_gl64_robust(&shell.to_gl()).rebuild_solid(WindingRule::Positive)
+    stop::rebuild_solid(&Manifold::from_mesh_gl64_robust(&shell.to_gl()), WindingRule::Positive)
 }

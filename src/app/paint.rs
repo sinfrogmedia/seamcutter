@@ -10,15 +10,16 @@ use super::look::*;
 use super::stage::{RAIL_WIDTH, clear_part};
 use super::*;
 use crate::view::{DrawMesh, DrawPiece, Paint, Projector, Scene};
+use crate::walls::Walls;
 use eframe::egui::{Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2};
 use eframe::egui_glow;
-use glam::Vec3;
+use glam::{DQuat, Vec3};
 use manifold_rust::manifold::Manifold;
 use seamcutter::find::Mirror;
 use seamcutter::painter::{Canvas, Change, Op, PaintJob, MOST_SPREAD, bit};
 
 /// Sizes that a brush can have, in millimeters.
-const SIZES: std::ops::RangeInclusive<f64> = 0.2..=20.0;
+const SIZES: std::ops::RangeInclusive<f64> = 0.1..=20.0;
 
 /// What the window is for at the moment.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -79,6 +80,8 @@ pub(super) struct PaintRoom {
     step: Option<u64>,
     /// Whether something isn't on the model yet.
     pub changed: bool,
+    /// Another number after each change.
+    pub edits: u64,
     pub after: Option<After>,
     /// To be left for this in the next frame.
     pub wish: Option<After>,
@@ -102,6 +105,8 @@ pub(super) struct PaintRoom {
     pointing: bool,
     radius: f64,
     edges: bool,
+    /// Whether fills stay within the color that they start on.
+    within: bool,
     /// Whether outlines follow creases.
     snap: bool,
     outline: Outline,
@@ -109,6 +114,8 @@ pub(super) struct PaintRoom {
     both: bool,
     /// Where the pointer was while painting.
     last: Option<Pos2>,
+    /// The color that is dragged to another place, and which place that is.
+    moving: Option<(u8, usize)>,
 }
 
 impl PaintRoom {
@@ -126,6 +133,7 @@ impl PaintRoom {
             redo: vec![],
             step: None,
             changed: false,
+            edits: 0,
             after: None,
             wish: None,
             tool: PaintTool::Brush,
@@ -140,11 +148,13 @@ impl PaintRoom {
             pointing: false,
             radius: 3.0,
             edges: true,
+            within: false,
             snap: true,
             outline: Outline::default(),
             merging: Merging::default(),
             both: false,
             last: None,
+            moving: None,
         }
     }
 
@@ -184,6 +194,7 @@ impl PaintRoom {
             spread: self.spread,
             radius: self.radius,
             edges: self.edges,
+            within: self.within,
             snap: self.snap,
             both: self.both,
             color: self.color,
@@ -199,6 +210,17 @@ impl PaintRoom {
     pub fn again(&mut self, ops: Vec<Op>) {
         self.clear();
         self.ahead = ops;
+    }
+
+    /// What was painted, if some of it isn't on the model yet.
+    pub fn loose(&self) -> Option<Vec<Op>> {
+        let ops = || self.touches.iter().flat_map(|t| t.ops.iter().cloned()).collect();
+        self.changed.then(ops)
+    }
+
+    /// The step that this paint is kept in already.
+    pub fn kept_in(&self) -> Option<u64> {
+        self.step
     }
 
     fn can(&self, back: bool) -> bool {
@@ -220,6 +242,7 @@ impl PaintRoom {
         }
         to.push(touch);
         self.changed = true;
+        self.edits = next_id();
     }
 
     fn begin(&mut self) {
@@ -249,6 +272,7 @@ impl PaintRoom {
                 touch.ops.push(op);
                 touch.changes.push(change);
                 self.changed = true;
+                self.edits = next_id();
             }
         }
     }
@@ -543,38 +567,31 @@ impl App {
         }
         let clear = clear_part(rect);
         self.camera.flat = false;
-        let mut projector = self.camera.projector(rect, clear);
+        let projector = self.camera.projector(rect, clear);
+        let hit = |app: &Self, at: egui::Pos2| {
+            let (from, to) = projector.ray(at);
+            app.paint.canvas.as_ref()?.hit(from, to).map(|h| h.1)
+        };
         let mut taken = false;
         if self.paint.canvas.is_some() && self.busy.is_none() {
             taken = self.paint_pointer(ui, &response, &projector, rect.height());
         }
         if !taken {
-            let d = response.drag_delta();
             let shift = ui.input(|i| i.modifiers.shift);
-            if response.dragged_by(egui::PointerButton::Middle) || (response.dragged() && shift) {
-                self.camera.pan(d.x, d.y, rect.height());
-            } else if response.dragged() {
-                self.camera.orbit(d.x, d.y);
-            }
+            let turning = response.dragged();
+            self.drag_view(&response, &projector, (rect, clear), (turning, shift), hit);
         }
-        if let Some(at) = response.hover_pos() {
+        if response.hover_pos().is_some() {
             // With Ctrl held it isn't scrolling for egui, but zooming.
             let grow = ui.input(|i| i.zoom_delta()) as f64;
             if grow != 1.0 && self.paint.tool.is_round() {
                 self.paint.resize(grow);
             }
-            let scroll = ui.input(|i| i.smooth_scroll_delta().y);
-            if scroll != 0.0 {
-                // What is under the pointer stays there, to get to small
-                // things quickly.
-                let before = self.camera.pixel(rect.height());
-                self.camera.zoom(scroll);
-                let off = at - clear.center();
-                let d = off * (1.0 - before / self.camera.pixel(rect.height()));
-                self.camera.pan(d.x, d.y, rect.height());
-            }
         }
-        projector = self.camera.projector(rect, clear);
+        self.scroll_view(ui.ctx(), &response, &projector, hit);
+        let whole = self.paint.canvas.iter().map(|c| (c.picker(), DQuat::IDENTITY, DVec3::ZERO));
+        self.stay_outside(Walls(whole.collect()));
+        let projector = self.camera.projector(rect, clear);
         let mut scene = Scene::default();
         let room = &self.paint;
         if let Some(canvas) = &room.canvas {
@@ -605,6 +622,9 @@ impl App {
                 renderer.paint(painter, &scene, eye, matrix);
             })),
         });
+        if bare() {
+            return;
+        }
         self.draw_paint_brush(&painter, &response, &projector);
         self.draw_outline(&painter, &response, &projector);
         let hint = match room.tool {
@@ -687,7 +707,7 @@ impl App {
             && room.last.is_none()
         {
             canvas.protect(room.locked);
-            canvas.light(lit.map(|(tri, _)| (tri, room.spread)));
+            canvas.light(lit.map(|(tri, _)| (tri, room.spread, room.within)));
         }
         if let Some((tri, _)) = over {
             let on = room.canvas.as_ref().map_or(0, |c| bit(c.color(tri)));
@@ -778,8 +798,8 @@ impl App {
                 _ if (fresh && i == 0)
                     || room.canvas.as_ref().is_some_and(|c| c.color(tri) != color) =>
                 {
-                    let spread = room.spread;
-                    room.put(Op::Fill { at: point, spread, color });
+                    let (spread, within) = (room.spread, room.within);
+                    room.put(Op::Fill { at: point, spread, color, fine: true, within });
                 }
                 _ => {}
             }
@@ -825,31 +845,6 @@ impl App {
     }
 
     // ------------------------------------------------------------ the cards
-
-    /// Switches between painting and cutting.
-    pub(super) fn sections(&mut self, ctx: &egui::Context, whole: Rect) {
-        let wide = whole.width() > 1180.0;
-        let (pivot, at) = if wide {
-            (Align2::CENTER_TOP, pos2(whole.center().x, whole.top() + MARGIN))
-        } else {
-            (Align2::LEFT_TOP, pos2(whole.left() + MARGIN, whole.top() + 70.0))
-        };
-        let mut section = self.section;
-        card(ctx, "sections", pivot, at, vec2(5.0, 4.0), |ui| {
-            ui.set_width(250.0);
-            let idle = self.busy.is_none();
-            ui.add_enabled_ui(idle, |ui| {
-                let list = [
-                    (Section::Paint, "Seam Painter", "Give the model its colors"),
-                    (Section::Cut, "Seam Cutter", "Cut the model into pieces"),
-                ];
-                choices(ui, &mut section, &list);
-            });
-        });
-        if section != self.section {
-            self.go_to(ctx, section);
-        }
-    }
 
     pub(super) fn go_to(&mut self, ctx: &egui::Context, section: Section) {
         match section {
@@ -939,6 +934,9 @@ impl App {
                 if row(ui, r, &mut spread) {
                     room.spread = spread / 100.0 * MOST_SPREAD;
                 }
+                let hint = "Fills only the color you click, up to where another one begins, so it doesn't \
+                            run over what you painted already";
+                tick(ui, &mut room.within, "Stop at other colors", hint);
             }
             tool @ (PaintTool::Brush | PaintTool::Erase | PaintTool::Smooth) => {
                 let hint = "Radius of the brush. Hold Ctrl and scroll over the model, or use [ and ]";
@@ -991,28 +989,68 @@ impl App {
     fn palette(&mut self, ui: &mut egui::Ui) {
         const SIZE: f32 = 42.0;
         let count = self.project.filaments.len();
+        let order = self.project.ordered();
+        // While one is dragged, the others make room for it.
+        let mut shown = order.clone();
+        if let Some((n, to)) = self.paint.moving {
+            shown.retain(|o| *o != n);
+            shown.insert(to.min(shown.len()), n);
+        }
+        let mut places = Vec::new();
+        let mut dragged = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for n in 1..=count as u8 {
+            let corner = ui.max_rect().min;
+            for (i, &n) in shown.iter().enumerate() {
                 let color = to_color32(self.project.filament_color(n));
-                let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(SIZE), Sense::click());
-                spot(ui, &format!("paint {n}"), &r);
-                ui.painter().rect_filled(rect.shrink(3.0), 8.0, color);
-                let on = self.paint.color == n;
-                if on || r.hovered() {
-                    let edge = Stroke::new(2.0, if on { ACCENT } else { MUTED });
-                    ui.painter().rect_stroke(rect, 10.0, edge, StrokeKind::Inside);
+                let (place, _) = ui.allocate_exact_size(egui::Vec2::splat(SIZE), Sense::hover());
+                places.push(place);
+                // It stays the same control wherever it goes.
+                let id = egui::Id::unique(("filament", n));
+                let r = ui.interact(place, id, Sense::click_and_drag());
+                spot(ui, &format!("paint {}", i + 1), &r);
+                if r.drag_started_by(egui::PointerButton::Primary) {
+                    self.paint.moving = Some((n, i));
                 }
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, strong(14.0), ink_on(color));
+                let held = self.paint.moving.is_some_and(|m| m.0 == n);
+                dragged |= held && r.dragged_by(egui::PointerButton::Primary);
+                let pointer = ui.ctx().pointer_latest_pos().filter(|_| held);
+                // The others slide to their places.
+                let time = if self.paint.moving.is_some() && !held { 0.12 } else { 0.0 };
+                let slide = |name: &str, to: f32| ui.ctx().animate_value_with_time(id.with(name), to, time);
+                let off = place.min - corner;
+                let rect = match pointer {
+                    Some(at) => {
+                        (slide("x", off.x), slide("y", off.y));
+                        Rect::from_center_size(at, place.size() * 1.08)
+                    }
+                    None => Rect::from_min_size(corner + vec2(slide("x", off.x), slide("y", off.y)), place.size()),
+                };
+                let mut painter = ui.painter().clone();
+                if pointer.is_some() {
+                    ui.painter().rect_stroke(place.shrink(3.0), 8.0, Stroke::new(1.5, EDGE), StrokeKind::Inside);
+                    painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, id));
+                }
+                painter.rect_filled(rect.shrink(3.0), 8.0, color);
+                let on = self.paint.color == n;
+                if on || r.hovered() || held {
+                    let edge = Stroke::new(2.0, if on { ACCENT } else { MUTED });
+                    painter.rect_stroke(rect, 10.0, edge, StrokeKind::Inside);
+                }
+                painter.text(rect.center(), Align2::CENTER_CENTER, i + 1, strong(14.0), ink_on(color));
                 let kept = self.paint.locked & bit(n) != 0;
                 if kept {
                     let at = Rect::from_center_size(rect.right_top() + vec2(-8.0, 8.0), vec2(17.0, 17.0));
-                    ui.painter().circle_filled(at.center(), 9.5, CARD);
-                    icon(ui.painter(), Icon::Lock, at.shrink(3.0), ACCENT);
+                    painter.circle_filled(at.center(), 9.5, CARD);
+                    icon(&painter, Icon::Lock, at.shrink(3.0), ACCENT);
+                }
+                if self.paint.moving.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    continue;
                 }
                 let name = self.project.filament_name(n);
                 let hint = if kept { "Right-click to stop protecting it" } else { "Right-click to protect it" };
-                let r = r.on_hover_text(format!("{name}\n{hint}"));
+                let r = r.on_hover_text(format!("{name}\nDrag to change the order\n{hint}"));
                 if r.clicked() {
                     self.paint.color = n;
                 }
@@ -1035,6 +1073,7 @@ impl App {
                 }
             }
         });
+        self.move_color(ui.ctx(), order, shown, &places, dragged);
         let n = self.paint.color;
         let name = self.project.filament_name(n);
         if let Some(rgb) = self.project.filaments.get_mut(n as usize - 1) {
@@ -1055,6 +1094,31 @@ impl App {
         }
     }
 
+    /// Follows a color that is dragged over the places of all of them, and lets
+    /// it stay where it is dropped.
+    fn move_color(&mut self, ctx: &egui::Context, order: Vec<u8>, shown: Vec<u8>, places: &[Rect], dragged: bool) {
+        /// Farther away than this, it goes back to where it was.
+        const NEAR: f32 = 70.0;
+        let Some((n, _)) = self.paint.moving else { return };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.paint.moving = None;
+        } else if dragged {
+            let Some(at) = ctx.pointer_latest_pos() else { return };
+            let far = |i: &usize| places[*i].distance_to_pos(at);
+            let best = (0..places.len()).min_by(|a, b| far(a).total_cmp(&far(b)));
+            let home = order.iter().position(|o| *o == n).unwrap_or(0);
+            let to = best.filter(|i| far(i) < NEAR).unwrap_or(home);
+            self.paint.moving = Some((n, to));
+            ctx.request_repaint();
+        } else {
+            self.paint.moving = None;
+            if shown != order {
+                self.project.reorder(shown);
+                self.project.version = next_id();
+            }
+        }
+    }
+
     pub(super) fn paint_keys(&mut self, ctx: &egui::Context) {
         use egui::Key::*;
         let (mut close, mut back) = (false, false);
@@ -1064,8 +1128,8 @@ impl App {
                 return;
             }
             for (n, key) in numbers.into_iter().enumerate() {
-                if i.key_pressed(key) && n < self.project.filaments.len() {
-                    self.paint.color = n as u8 + 1;
+                if i.key_pressed(key) && let Some(&n) = self.project.ordered().get(n) {
+                    self.paint.color = n;
                 }
             }
             for (key, up) in [(OpenBracket, false), (CloseBracket, true)] {

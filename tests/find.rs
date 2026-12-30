@@ -1,4 +1,4 @@
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use manifold_rust::linalg::Vec3;
 use manifold_rust::manifold::Manifold;
 use seamcutter::apart;
@@ -265,6 +265,12 @@ fn colors_that_touch_in_several_places_come_apart() {
         let halves = apart::cut(around::Whole::Lent(&skin), &found.line, join).unwrap();
         let [above, below] = [halves.above, halves.below];
         assert_eq!(halves.pegs, if join.is_some() { 2 } else { 0 });
+        // Without the solid it comes out the same.
+        let light = Skin::of_mesh(seamcutter::mesh::Mesh::from_solid(&skin.solid));
+        let light = around::Whole::Own(Box::new(light));
+        let same = apart::cut(light, &found.line, join).unwrap();
+        near(same.above.volume(), above.volume(), 1e-6);
+        near(same.below.volume(), below.volume(), 1e-6);
         if join.is_none() {
             near(above.volume() + below.volume(), whole, 0.01);
             near(below.volume(), 16000.0 - 64.0, 60.0);
@@ -277,7 +283,7 @@ fn colors_that_touch_in_several_places_come_apart() {
         }
     }
     // Or one of them gets a thick body that slides into the other.
-    let recess = around::Recess { depth: 6.0, rim: 3.0, slope: 45.0, gap: 0.15, flip: false };
+    let recess = around::Recess { depth: 6.0, rim: 3.0, slope: 45.0, gap: 0.15, flip: false, taper: 10.0 };
     let line = apart::area(&skin, DVec3::new(0.0, 0.0, -20.0), 6).unwrap();
     for flip in [false, true] {
         let join = around::Join::Recess(around::Recess { flip, ..recess });
@@ -310,4 +316,278 @@ fn colors_that_touch_in_several_places_come_apart() {
     let text = serde_json::to_string(&found.line).unwrap();
     let again: around::Loop = serde_json::from_str(&text).unwrap();
     assert_eq!((again.also.len(), again.colors), (2, found.line.colors));
+}
+
+#[test]
+fn areas_that_are_picked_come_off_together() {
+    // A gray leg, a white sock, a gray shoe with a white stripe, and a white sole.
+    let block = |x: f64, z: [f64; 2]| {
+        Manifold::cube(Vec3::new(x, x, z[1] - z[0]), true)
+            .translate(Vec3::new(0.0, 0.0, (z[0] + z[1]) / 2.0))
+    };
+    let solid = block(16.0, [0.0, 500.0]).union(&block(24.0, [0.0, 20.0])).refine_to_length(1.0);
+    let mut mesh = seamcutter::mesh::Mesh::from_solid(&solid);
+    let color = |t: &[u32; 3]| {
+        let at = t.iter().map(|&i| mesh.verts[i as usize]).sum::<DVec3>() / 3.0;
+        match at.z {
+            z if z > 30.0 => 1,
+            z if z > 20.01 => 2,
+            z if z < 5.0 => 2,
+            z if at.x > 11.9 && (10.0..14.0).contains(&z) && at.y.abs() < 6.0 => 2,
+            _ => 1,
+        }
+    };
+    mesh.paint = mesh.tris.iter().map(color).collect();
+    let solid = Manifold::from_mesh_gl64(&mesh.to_gl());
+    let whole = solid.volume();
+    let skin = Skin::new(around::join(&[Colored { solid, own: 1 }]));
+    let sock = (DVec3::new(8.0, 0.0, 25.0), 2);
+    let shoe = (DVec3::new(-12.0, 0.0, 12.0), 1);
+    let stripe = (DVec3::new(12.0, 0.0, 12.0), 2);
+    let sole = (DVec3::new(0.0, -12.0, 2.0), 2);
+    let below = |picks: &[(DVec3, u8)], join| {
+        let found = apart::picked(&skin, picks);
+        let line = found.line.unwrap();
+        assert_eq!(line.picks().len(), picks.len());
+        // It is the same after saving.
+        let text = serde_json::to_string(&line).unwrap();
+        let line: around::Loop = serde_json::from_str(&text).unwrap();
+        let halves = apart::cut(around::Whole::Lent(&skin), &line, join).unwrap();
+        (halves, found.along.contains(&true))
+    };
+    // The sock takes along what hangs on it, and the cut is where the seam is
+    // shown. The white of the sole must not be taken for the sock.
+    let (halves, along) = below(&[sock], None);
+    assert!(along);
+    near(halves.below.bounding_box().max.z, 30.0, 1.0);
+    near(halves.above.volume() + halves.below.volume(), whole, 1.0);
+    for join in [
+        None,
+        Some(around::Join::Recess(around::Recess {
+            depth: 4.0, rim: 1.0, slope: 0.0, gap: 0.15, flip: false, taper: 10.0,
+        })),
+    ] {
+        let (halves, along) = below(&[sock, shoe, stripe, sole], join);
+        assert!(!along);
+        near(halves.above.bounding_box().min.z, 30.0, 1.0);
+        // What is new on each side has the color that it has at the seam.
+        let top = halves.below.bounding_box().max.z;
+        let mesh = seamcutter::mesh::Mesh::from_solid(&halves.below);
+        for (t, paint) in mesh.tris.iter().zip(&mesh.paint) {
+            if t.iter().all(|&i| mesh.verts[i as usize].z > top - 0.1) {
+                assert_eq!(*paint, 2);
+            }
+        }
+        let mesh = seamcutter::mesh::Mesh::from_solid(&halves.above);
+        assert!(mesh.paint.iter().all(|n| *n == 1));
+    }
+    // The shoe without the sock comes off below it.
+    let (halves, _) = below(&[shoe, sole], None);
+    near(halves.above.bounding_box().min.z, 20.0, 1.0);
+    // Two clicks on one area are one.
+    let twice = apart::picked(&skin, &[sock, (DVec3::new(-8.0, 0.0, 26.0), 2)]);
+    assert_eq!(twice.line.unwrap().picks().len(), 1);
+    // The sock and the sole don't touch, so each is a line of its own. The sole
+    // hangs on the sock, so it goes first.
+    let far = apart::picked(&skin, &[sock, sole]).line.unwrap();
+    assert_eq!((far.filament, far.apart.len()), (2, 1));
+    assert!(far.area.unwrap().z < 5.0 && far.apart[0].area.unwrap().z > 20.0);
+    let ends = apart::picked(&skin, &[(DVec3::new(8.0, 0.0, 60.0), 1), sole]).line.unwrap();
+    assert_eq!(ends.apart.len(), 1);
+}
+
+#[test]
+fn joints_show_before_the_cut() {
+    let solid = Manifold::cylinder(60.0, 10.0, 10.0, 64).refine_to_length(2.0);
+    let skin = Skin::new(solid);
+    let ring: Vec<DVec3> = (0..64)
+        .map(|i| (DVec2::from_angle(std::f64::consts::TAU * i as f64 / 64.0) * 10.0).extend(30.0))
+        .collect();
+    let out = ring.iter().map(|p| p.truncate().normalize().extend(0.0)).collect();
+    let line = around::Loop { points: ring, out, ..Default::default() };
+    let film = Film::new(&skin, &line, 0.5);
+    let recess = |depth: f64| around::Recess { depth, rim: 2.0, slope: 0.0, gap: 0.15, flip: false, taper: 10.0 };
+    let top = |g: &around::Ghost| g.tris.iter().flatten().map(|p| p.z).fold(0.0, f64::max);
+    for depth in [3.0, 9.0] {
+        let ghost = around::ghost(&skin, &film, &around::Join::Recess(recess(depth)));
+        assert!(ghost.fits && !ghost.lines.is_empty());
+        near(top(&ghost), 30.0 + depth, 0.3);
+    }
+    // Too tall for what is above.
+    assert!(!around::ghost(&skin, &film, &around::Join::Recess(recess(40.0))).fits);
+    let pegs = around::Pegs { count: 2, diameter: 3.0, depth: 7.0, gap: 0.1, wall: 1.0, flip: true };
+    let ghost = around::ghost(&skin, &film, &around::Join::Pegs(pegs));
+    let low = ghost.tris.iter().flatten().map(|p| p.z).fold(99.0, f64::min);
+    assert!(ghost.fits);
+    near(low, 23.0, 0.3);
+}
+
+/// A solid with the color that `color` gives the middle of each triangle.
+fn painted(solid: &Manifold, color: impl Fn(DVec3) -> u8) -> Skin {
+    let mut mesh = seamcutter::mesh::Mesh::from_solid(solid);
+    let middle = |t: &[u32; 3]| t.iter().map(|&i| mesh.verts[i as usize]).sum::<DVec3>() / 3.0;
+    mesh.paint = mesh.tris.iter().map(|t| color(middle(t))).collect();
+    let solid = Manifold::from_mesh_gl64(&mesh.to_gl());
+    Skin::new(around::join(&[Colored { solid, own: 1 }]))
+}
+
+fn post(r: f64, x: f64, z: [f64; 2]) -> Manifold {
+    Manifold::cylinder(z[1] - z[0], r, r, 64).translate(Vec3::new(x, 0.0, z[0]))
+}
+
+fn width(solid: &Manifold, z: f64) -> f64 {
+    let b = solid.slice(z).bounds();
+    b.max.x - b.min.x
+}
+
+#[test]
+fn a_foot_leaves_the_cuff_and_the_other_foot_alone() {
+    // Shoes wider than the cuffs above them, and almost touching.
+    let leg = |x: f64| {
+        post(8.0, x, [30.0, 200.0]).union(&post(4.0, x, [19.0, 31.0])).union(&post(12.0, x, [0.0, 20.0]))
+    };
+    let bar = Manifold::cube(Vec3::new(40.0, 16.0, 20.0), true).translate(Vec3::new(12.0, 0.0, 195.0));
+    let solid = leg(0.0).union(&leg(24.2)).union(&bar).refine_to_length(1.5);
+    let skin = painted(&solid, |p| if p.z > 29.99 { 1 } else { 2 });
+    let line = apart::area(&skin, DVec3::new(4.0, 0.0, 25.0), 2).unwrap();
+    let recess = around::Recess {
+        depth: 5.0, rim: 3.0, slope: 45.0, gap: 0.15, flip: false, taper: 10.0,
+    };
+    let ghost = apart::preview(&skin, &line, &recess).unwrap();
+    assert!(ghost.fits && ghost.only.is_none() && ghost.way.unwrap().z > 0.99);
+    let top = ghost.tris.iter().flatten().map(|p| p.z).fold(0.0, f64::max);
+    // It counts from the end of the seam, which goes in a little at the edge.
+    assert!((35.0..37.0).contains(&top), "{top}");
+    let halves = apart::cut(around::Whole::Lent(&skin), &line, Some(around::Join::Recess(recess))).unwrap();
+    let (rest, foot) = (halves.above, halves.below);
+    near(foot.bounding_box().max.z, top - 0.15, 0.1);
+    // The body is within the sock's outline and gets narrower.
+    let (low, high) = (width(&foot, top - 4.5), width(&foot, top - 0.5));
+    assert!((6.5..8.0).contains(&low), "{low}");
+    near(low - high, 2.0 * 4.0 * 10f64.to_radians().tan(), 0.2);
+    // Nothing is taken off the shoe, or added to the other one.
+    near(foot.slice(10.0).area(), solid.slice(10.0).area() / 2.0, 0.5);
+    // The pocket leaves the space that was asked for.
+    assert!(foot.intersection(&rest).volume() < 0.01);
+    let moved = foot.translate(Vec3::new(0.0, 0.0, -2.0));
+    assert!(moved.intersection(&rest).volume() < 0.01);
+}
+
+#[test]
+fn a_head_gets_a_flat_end() {
+    let block = Manifold::cube(Vec3::new(40.0, 40.0, 40.0), true).translate(Vec3::new(0.0, 0.0, 20.0));
+    let solid = block.union(&post(6.0, 0.0, [30.0, 60.0])).union(&post(10.0, 0.0, [55.0, 75.0]));
+    let solid = solid.refine_to_length(1.0);
+    // The collar is higher on one side.
+    let skin = painted(&solid, |p| if p.z > 47.0 + p.x * 0.6 { 2 } else { 1 });
+    let line = apart::area(&skin, DVec3::new(10.0, 0.0, 65.0), 2).unwrap();
+    for (depth, flip) in [(4.0, false), (10.0, false), (3.0, true)] {
+        let recess = around::Recess { depth, rim: 3.0, slope: 45.0, gap: 0.15, flip, taper: 10.0 };
+        let ghost = apart::preview(&skin, &line, &recess).unwrap();
+        assert_eq!(ghost.way.unwrap().z < 0.0, !flip);
+        let join = Some(around::Join::Recess(recess));
+        let halves = apart::cut(around::Whole::Lent(&skin), &line, join).unwrap();
+        let (head, body) = (halves.above, halves.below);
+        assert!(head.intersection(&body).volume() < 0.01);
+        if flip {
+            continue;
+        }
+        let low = head.bounding_box().min.z;
+        near(low, 47.0 - 3.6 - depth + 0.15, 0.7);
+        // All of the end is flat, and as wide as the taper leaves it.
+        let mesh = seamcutter::mesh::Mesh::from_solid(&head);
+        let flat = |t: &&[u32; 3]| t.iter().all(|&i| mesh.verts[i as usize].z < low + 0.01);
+        let area: f64 = mesh.tris.iter().filter(flat).map(|t| {
+            let [a, b, c] = t.map(|i| mesh.verts[i as usize]);
+            (b - a).cross(c - a).length() / 2.0
+        }).sum();
+        near(area, head.slice(low + 0.05).area(), 1.0);
+        assert!(area > 12.0, "{area}");
+        let moved = head.translate(Vec3::new(0.0, 0.0, 3.0));
+        assert!(moved.intersection(&body).volume() < 0.01);
+    }
+}
+
+#[test]
+fn areas_that_do_not_touch_become_pieces_of_their_own() {
+    // A body with two arms, each with a hand behind a bracelet.
+    let block = |x: [f64; 2], r: f64| {
+        Manifold::cube(Vec3::new(x[1] - x[0], r * 2.0, r * 2.0), true)
+            .translate(Vec3::new((x[0] + x[1]) / 2.0, 0.0, 50.0))
+    };
+    let solid = block([-20.0, 20.0], 20.0).union(&block([-60.0, 60.0], 5.0)).refine_to_length(1.5);
+    let skin = painted(&solid, |p| match p.x.abs() {
+        x if x < 24.99 => 1,
+        x if x > 45.0 || x < 40.0 => 2,
+        _ => 3,
+    });
+    let whole = solid.volume();
+    let at = |x: f64| (DVec3::new(x, -5.0, 50.0), 2);
+    // Whatever the order of the clicks, hands go before the arms they are on.
+    for picks in [[at(30.0), at(-55.0), at(55.0), at(-30.0)], [at(55.0), at(30.0), at(-30.0), at(-55.0)]] {
+        let line = apart::picked(&skin, &picks).line.unwrap();
+        let text = serde_json::to_string(&line).unwrap();
+        let line: around::Loop = serde_json::from_str(&text).unwrap();
+        let lines: Vec<around::Loop> = line.each().collect();
+        assert_eq!(lines.len(), 4);
+        let recess = around::Recess {
+            depth: 2.0, rim: 3.0, slope: 45.0, gap: 0.0, flip: false, taper: 10.0,
+        };
+        for join in [None, Some(around::Join::Recess(recess))] {
+            let mut rest = skin.solid.clone();
+            let mut sizes = Vec::new();
+            for line in &lines {
+                let now = Skin::new(rest);
+                let halves = apart::cut(around::Whole::Lent(&now), line, join).unwrap();
+                let (part, left) = match halves.second_up {
+                    true => (halves.above, halves.below),
+                    false => (halves.below, halves.above),
+                };
+                let b = part.bounding_box();
+                sizes.push((b.min.x.abs().min(b.max.x.abs()), b.min.x.abs().max(b.max.x.abs())));
+                assert_eq!(seamcutter::mesh::loose_parts(&part).len(), 1);
+                rest = left;
+            }
+            sizes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(sizes[..2].iter().all(|s| s.0 < 26.0 && s.1 < 48.0), "{sizes:?}");
+            assert!(sizes[2..].iter().all(|s| s.0 > 40.0 && s.1 > 59.9), "{sizes:?}");
+            if join.is_none() {
+                near(rest.volume(), whole - 2.0 * 35.0 * 100.0, 30.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_picked_on_both_sides_has_no_other_side() {
+    let block = |x: f64, r: f64| {
+        Manifold::cube(Vec3::new(x, r * 2.0, r * 2.0), true).translate(Vec3::new(0.0, 0.0, 50.0))
+    };
+    let solid = block(40.0, 20.0).union(&block(120.0, 5.0)).refine_to_length(2.0);
+    let skin = painted(&solid, |p| if p.x.abs() < 24.0 { 1 } else { 2 });
+    let [left, right] = [-40.0, 40.0].map(|x| (DVec3::new(x, -5.0, 50.0), 2));
+    assert_eq!(apart::others(&skin, &[left], &[right]), vec![right]);
+    assert_eq!(apart::others(&skin, &[left, right], &[right, left]), vec![]);
+}
+
+#[test]
+fn a_recess_keeps_a_hollow_and_says_early_when_there_is_no_room() {
+    let cube = |x: f64, y: f64, z: f64, at: f64| {
+        Manifold::cube(Vec3::new(x, y, z), true).translate(Vec3::new(0.0, 0.0, at))
+    };
+    // A hollow well inside the picked end.
+    let solid = cube(30.0, 30.0, 80.0, 0.0).difference(&cube(10.0, 10.0, 10.0, 30.0)).refine_to_length(2.0);
+    let skin = painted(&solid, |p| if p.z > 10.0 { 2 } else { 1 });
+    let line = apart::picked(&skin, &[(DVec3::new(15.0, 0.0, 30.0), 2)]).line.unwrap();
+    let recess = around::Recess { depth: 3.0, rim: 3.0, slope: 45.0, gap: 0.0, flip: false, taper: 10.0 };
+    let cut = |skin: &Skin, line: &around::Loop| {
+        apart::cut(around::Whole::Lent(skin), line, Some(around::Join::Recess(recess)))
+    };
+    let halves = cut(&skin, &line).unwrap();
+    near(halves.above.volume() + halves.below.volume(), 72000.0 - 1000.0, 30.0);
+    // A rod too thin for walls around the pocket.
+    let rod = cube(2.0, 2.0, 80.0, 0.0).refine_to_length(0.5);
+    let skin = painted(&rod, |p| if p.z > 10.0 { 2 } else { 1 });
+    let line = apart::picked(&skin, &[(DVec3::new(1.0, 0.0, 30.0), 2)]).line.unwrap();
+    assert!(cut(&skin, &line).err().unwrap().contains("no room"));
 }

@@ -1,6 +1,7 @@
 //! Checking whether the pieces will print, and saving them: as models for a
 //! slicer, or as a project to come back to.
 
+use super::backup::Extra;
 use super::look::*;
 use super::work::Done;
 use super::*;
@@ -14,6 +15,7 @@ use seamcutter::cut::BedFit;
 use seamcutter::files::{self, Group, Part, Settings};
 use seamcutter::mesh::Mesh;
 use seamcutter::orient::{self, Way as Pose};
+use seamcutter::shot;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +24,10 @@ use std::path::Path;
 const NOZZLE: f64 = 0.4;
 /// Space between pieces on the plate.
 const APART: f64 = 5.0;
+
+/// Turned for the least support, kept in place, numbered without gaps, and
+/// what was turned by hand.
+pub(super) type Laid = (bool, bool, bool, Vec<(u64, usize)>);
 
 /// The pieces, and how they are to be laid out.
 #[derive(Clone, PartialEq)]
@@ -207,6 +213,36 @@ impl App {
     }
 
     pub(super) fn export_panel(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let before = self.laid();
+        self.plate_card(ui, frame);
+        if self.laid() != before {
+            self.plate_undo[0].push(before);
+            self.plate_undo[1].clear();
+        }
+    }
+
+    /// How things are set to lie on the plate.
+    fn laid(&self) -> Laid {
+        (self.turn_best, self.keep_place, self.setup.close_gaps, self.turns.clone())
+    }
+
+    /// Undo and redo for the plate alone.
+    pub(super) fn plate_step(&mut self, ctx: &egui::Context, back: bool) {
+        let now = self.laid();
+        let Some(laid) = self.plate_undo[!back as usize].pop() else {
+            if back {
+                let text = "Nothing to undo on this page. Your model and its paint are unchanged.";
+                self.say(ctx, text, MUTED);
+            }
+            return;
+        };
+        self.plate_undo[back as usize].push(now);
+        (self.turn_best, self.keep_place, self.setup.close_gaps, self.turns) = laid;
+        self.plate_moved = true;
+        self.say(ctx, if back { "Undone." } else { "Redone." }, MUTED);
+    }
+
+    fn plate_card(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         title(ui, "Will it print?");
         let key = self.plate_key();
         let fresh = self.plate.get(&key).cloned();
@@ -248,7 +284,7 @@ impl App {
         }
         // Numbers that aren't used, before the last one that is.
         let used = colors_in(&self.project.pieces);
-        if used.iter().zip(1..).any(|(&n, i)| n != i) {
+        if used.iter().any(|n| self.project.number(*n) as usize > used.len()) {
             let n = used.len();
             let hint = "The slicer then only needs as many filaments as there are colors. Load them \
                         in the order they have here";
@@ -322,10 +358,11 @@ impl App {
         let ready = self.plate.get(&key).cloned();
         let (pieces, ways) = (self.project.pieces.clone(), self.ways.clone());
         let (filaments, close) = (self.project.filaments.clone(), self.setup.close_gaps);
-        self.start(ctx, "Opening the slicer…", move || {
+        let order = self.project.ordered();
+        self.start_sure(ctx, "Opening the slicer…", move || {
             let plate = ready.unwrap_or_else(|| Arc::new(make_plate(pieces, &key, &ways)));
             let path = slicer::handover(&title)?;
-            files::write_3mf_as(&path, &plate.parts, &filaments, close)?;
+            files::write_3mf_as(&path, &plate.parts, &filaments, &order, close)?;
             slicer.open(&path)?;
             // The file is only passed on, so the work still counts as unsaved.
             let message = format!("Opened the pieces in {}.", slicer.name);
@@ -397,7 +434,7 @@ impl App {
 
     fn export(&mut self, ctx: &egui::Context, frame: &eframe::Frame, stl: bool) {
         let title = files::safe_name(&self.project.title);
-        let dialog = rfd::FileDialog::new().set_parent(frame);
+        let dialog = self.save_dialog().set_parent(frame);
         let picked = if stl {
             dialog.set_title("Choose where to put the folder of STL files").pick_folder()
         } else {
@@ -414,17 +451,21 @@ impl App {
     /// `path` is a 3MF file, or for STLs the folder that gets a new subfolder.
     pub(super) fn export_to(&mut self, ctx: &egui::Context, path: PathBuf, stl: bool) {
         let title = self.project.title.clone();
-        let version = Some(self.project.version);
+        // The whole model with its paint and steps isn't in there, so a project
+        // or a painted model has yet to be saved.
+        let enough = self.path.is_none() && !self.project.pieces.iter().any(Piece::painted);
+        let version = enough.then_some(self.project.version);
         let key = self.plate_key();
         let ready = self.plate.get(&key).cloned();
         let (pieces, ways) = (self.project.pieces.clone(), self.ways.clone());
         let (filaments, close) = (self.project.filaments.clone(), self.setup.close_gaps);
-        self.start(ctx, "Saving…", move || {
+        let order = self.project.ordered();
+        self.start_sure(ctx, "Saving…", move || {
             let plate = ready.unwrap_or_else(|| Arc::new(make_plate(pieces, &key, &ways)));
             let place = if stl {
                 files::export_stls(&path, &title, &plate.parts)?
             } else {
-                files::write_3mf_as(&path, &plate.parts, &filaments, close)?;
+                files::write_3mf_as(&path, &plate.parts, &filaments, &order, close)?;
                 path
             };
             let n = plate.parts.len();
@@ -449,7 +490,7 @@ impl App {
             .save_file();
         let Some(path) = picked else { return };
         let width = self.bed.x;
-        self.start(ctx, "Making the fit test…", move || {
+        self.start_sure(ctx, "Making the fit test…", move || {
             let gaps = [0.05, 0.1, 0.15, 0.2, 0.3];
             let made = coupon::fit_test(&fit, &gaps)?;
             let part = |(name, solid)| Part::new(name, Mesh::from_solid(&solid));
@@ -465,6 +506,15 @@ impl App {
 
     // ------------------------------------------------------------ projects
 
+    /// Starts next to the open project. New ones go to the program's own folder
+    /// for them, if it was installed; else Windows knows the last place.
+    fn save_dialog(&self) -> rfd::FileDialog {
+        let near = self.path.as_ref().and_then(|p| p.parent()).filter(|f| f.is_dir());
+        let folder = near.map(PathBuf::from).or_else(seamcutter::setup::projects);
+        let dialog = rfd::FileDialog::new();
+        folder.iter().fold(dialog, |dialog, folder| dialog.set_directory(folder))
+    }
+
     pub(super) fn save_project(&mut self, ctx: &egui::Context, frame: &eframe::Frame, ask: bool) {
         if self.project.pieces.is_empty() || self.busy.is_some() {
             return;
@@ -475,7 +525,7 @@ impl App {
         }
         let known = self.path.clone().filter(|_| !ask);
         let path = known.or_else(|| {
-            rfd::FileDialog::new()
+            self.save_dialog()
                 .set_parent(frame)
                 .add_filter("SeamCutter project", &[project::EXTENSION])
                 .set_file_name(format!(
@@ -495,9 +545,9 @@ impl App {
             Some(e) => e.back.clone(),
             None => (self.project.clone(), self.setup.clone()),
         };
-        self.start(ctx, "Saving…", move || {
+        self.start_sure(ctx, "Saving…", move || {
             let version = Some(project.version);
-            store(&path, project, setup)?;
+            store(&path, project, setup, None)?;
             let message = format!("Saved the project to {}", path.display());
             Ok(Done::Saved { message, version, path: Some(path) })
         });
@@ -506,7 +556,7 @@ impl App {
     /// For scripted runs: tells about the state in words.
     #[cfg(debug_assertions)]
     pub(super) fn print_state(&self) {
-        println!("section {:?}, filaments {:?}", self.section, self.project.filaments);
+        println!("section {:?}, filaments {:?}, order {:?}", self.section, self.project.filaments, self.project.order);
         println!("panel {:?}, steps {:?}", self.panel, self.project.steps.iter().map(|s| &s.label).collect::<Vec<_>>());
         for p in &self.project.pieces {
             println!(
@@ -557,12 +607,23 @@ struct SavedStep {
 struct SavedProject {
     title: String,
     filaments: Vec<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    order: Vec<u8>,
     pieces: Vec<SavedPiece>,
     steps: Vec<SavedStep>,
     setup: Setup,
+    /// Only in backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra: Option<Extra>,
 }
 
-fn store(path: &Path, project: Project, setup: Setup) -> Result<(), String> {
+/// Writes a project, or with `extra` a backup of one.
+pub(super) fn store(
+    path: &Path,
+    project: Project,
+    setup: Setup,
+    extra: Option<Extra>,
+) -> Result<(), String> {
     // Most pieces are the same in several steps, so each shape is kept once.
     let (mut places, mut meshes) = (HashMap::new(), Vec::new());
     let mut list = |pieces: &[Piece]| -> Vec<SavedPiece> {
@@ -591,13 +652,110 @@ fn store(path: &Path, project: Project, setup: Setup) -> Result<(), String> {
     });
     let steps = steps.collect();
     let pieces = list(&project.pieces);
-    let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let saved = SavedProject { title, filaments: project.filaments, pieces, steps, setup };
+    let mut picture = None;
+    let mut title = project.title;
+    if extra.is_none() {
+        let shapes: Vec<_> = pieces.iter().map(|p| &*meshes[p.mesh]).collect();
+        picture = png(&portrait(&pieces, &shapes, &project.filaments));
+        title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    }
+    let (filaments, order) = (project.filaments, project.order);
+    let saved = SavedProject { title, filaments, order, pieces, steps, setup, extra };
     let state = serde_json::to_value(&saved).map_err(|e| format!("Couldn't save: {e}"))?;
-    project::write(path, &state, &meshes.iter().map(|m| &**m).collect::<Vec<_>>())
+    let meshes: Vec<_> = meshes.iter().map(|m| &**m).collect();
+    project::write(path, &state, &meshes, picture.as_deref())
+}
+
+/// What the screen with all projects shows of one.
+pub(super) struct Glance {
+    pub pieces: usize,
+    pub filaments: Vec<[u8; 3]>,
+    /// Red, green, blue and alpha of `shot::SIZE`.
+    pub picture: Vec<u8>,
+}
+
+/// Looks into a project without opening it. Those without a picture get one,
+/// which is kept in the file `kept` as that takes a while.
+pub(super) fn glance(path: &Path, kept: Option<&Path>) -> Result<Glance, String> {
+    let damaged = || "This project is damaged.".to_owned();
+    let (state, picture) = project::peek(path)?;
+    let saved: SavedProject = serde_json::from_value(state).map_err(|_| damaged())?;
+    let ready = picture.or_else(|| std::fs::read(kept?).ok()).and_then(|data| pixels(&data));
+    let picture = match ready {
+        Some(picture) => picture,
+        None => {
+            let used: Vec<usize> = shown(&saved.pieces).map(|p| p.mesh).collect();
+            let (_, meshes) = project::read_some(path, |_, i| used.contains(&i))?;
+            if saved.pieces.iter().any(|p| p.mesh >= meshes.len()) {
+                return Err(damaged());
+            }
+            let shapes: Vec<_> = saved.pieces.iter().map(|p| &meshes[p.mesh]).collect();
+            let picture = portrait(&saved.pieces, &shapes, &saved.filaments);
+            if let Some((kept, data)) = kept.zip(png(&picture)) {
+                let _ = std::fs::write(kept, data);
+            }
+            picture
+        }
+    };
+    let pieces = saved.pieces.iter().filter(|p| !p.dowel).count();
+    let order = ordered(&saved.order, saved.filaments.len().min(255) as u8);
+    let filaments = order.iter().map(|n| saved.filaments[*n as usize - 1]).collect();
+    Ok(Glance { pieces, filaments, picture })
+}
+
+/// The pieces to show in a picture: those that aren't hidden, unless all are.
+fn shown(pieces: &[SavedPiece]) -> impl Iterator<Item = &SavedPiece> {
+    let any = pieces.iter().any(|p| p.visible && !p.dowel);
+    pieces.iter().filter(move |p| !any || (p.visible && !p.dowel))
+}
+
+/// `shapes` are the meshes of the pieces.
+fn portrait(pieces: &[SavedPiece], shapes: &[&Mesh], filaments: &[[u8; 3]]) -> Vec<u8> {
+    let project = Project { filaments: filaments.to_vec(), ..Default::default() };
+    let colored = !filaments.is_empty() || shapes.iter().any(|m| m.paint.iter().any(|p| *p != 0));
+    let byte = |c: [f32; 3]| c.map(|c| (c * 255.0) as u8);
+    let list: Vec<_> = shown(pieces)
+        .map(|piece| {
+            let index = pieces.iter().position(|p| std::ptr::eq(p, piece)).unwrap();
+            let mesh = shapes[index];
+            let own = filament_of(&piece.settings);
+            let plain = byte(PALETTE[piece.color % PALETTE.len()]);
+            let project = &project;
+            (mesh, move |t: usize| match mesh.paint.get(t) {
+                _ if !colored => plain,
+                None | Some(0) => byte(project.filament_color(own)),
+                Some(n) => byte(project.filament_color(*n)),
+            })
+        })
+        .collect();
+    shot::portrait(&list)
+}
+
+fn png(picture: &[u8]) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let [wide, high] = shot::SIZE.map(|n| n as u32);
+    let kind = image::ExtendedColorType::Rgba8;
+    image::write_buffer_with_format(&mut out, picture, wide, high, kind, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn pixels(data: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    let [wide, high] = shot::SIZE.map(|n| n as u32);
+    (limits.max_image_width, limits.max_image_height) = (Some(wide), Some(high));
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    (image.width() == wide && image.height() == high).then(|| image.into_rgba8().into_raw())
 }
 
 pub(super) fn resume(path: &Path) -> Result<Done, String> {
+    let (project, setup, _) = read_back(path)?;
+    Ok(Done::Resumed { project, setup, path: path.to_owned() })
+}
+
+/// Reads what `store` wrote.
+pub(super) fn read_back(path: &Path) -> Result<(Project, Setup, Extra), String> {
     let damaged = || format!("{} is damaged and can't be opened.", path.display());
     let (state, meshes) = project::read(path)?;
     let saved: SavedProject = serde_json::from_value(state).map_err(|_| damaged())?;
@@ -660,8 +818,9 @@ pub(super) fn resume(path: &Path) -> Result<Done, String> {
         title: saved.title,
         pieces,
         filaments: saved.filaments,
+        order: saved.order,
         steps,
         version: next_id(),
     };
-    Ok(Done::Resumed { project, setup: saved.setup, path: path.to_owned() })
+    Ok((project, saved.setup, saved.extra.unwrap_or_default()))
 }

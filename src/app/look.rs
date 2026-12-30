@@ -23,6 +23,8 @@ pub(super) const BAD: Color32 = Color32::from_rgb(244, 112, 100);
 pub(super) const CARD_WIDTH: f32 = 372.0;
 /// Space between the cards and the window's edge.
 pub(super) const MARGIN: f32 = 16.0;
+/// Up to this width of the window, not everything fits side by side at the top.
+pub(super) const NARROW: f32 = 1260.0;
 
 fn strong_family() -> FontFamily {
     FontFamily::Name("strong".into())
@@ -98,6 +100,18 @@ pub(super) fn dress(ctx: &egui::Context) {
     });
 }
 
+/// Whether a recording shows only the model.
+pub(super) fn bare() -> bool {
+    bare_part() > 0
+}
+
+pub(super) fn bare_part() -> u8 {
+    #[cfg(debug_assertions)]
+    return crate::autopilot::BARE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(debug_assertions))]
+    0
+}
+
 /// Lets scripted runs find a control by its name.
 pub(super) fn spot(ui: &Ui, name: &str, r: &Response) {
     spot_at(ui, name, r.rect);
@@ -121,14 +135,13 @@ pub(super) enum Icon {
     Flat,
     Draw,
     Around,
-    Plug,
-    Key,
     Colors,
     Folder,
     Undo,
     Redo,
     Check,
     Warn,
+    Eye,
     EyeOff,
     More,
     Close,
@@ -141,6 +154,8 @@ pub(super) enum Icon {
     Smooth,
     Outline,
     Lock,
+    Home,
+    Help,
 }
 
 /// Draws an icon from lines on a 24 by 24 grid.
@@ -176,15 +191,6 @@ pub(super) fn icon(painter: &egui::Painter, which: Icon, at: Rect, color: Color3
             path(&[[7.0, 4.0], [17.0, 4.0]], false);
             path(&[[8.0, 20.0], [16.0, 20.0]], false);
         }
-        Icon::Plug => {
-            path(&[[3.0, 9.0], [21.0, 9.0]], false);
-            path(&[[7.0, 9.0], [9.0, 18.0], [15.0, 18.0], [17.0, 9.0]], false);
-            path(&[[12.0, 2.5], [12.0, 6.0]], false);
-        }
-        Icon::Key => {
-            path(&[[8.0, 20.0], [8.0, 9.0], [10.0, 5.0], [14.0, 5.0], [16.0, 9.0], [16.0, 20.0]], false);
-            path(&[[4.0, 20.0], [20.0, 20.0]], false);
-        }
         Icon::Colors => {
             for [x, y] in [[8.0, 9.0], [16.0, 9.0], [12.0, 16.0]] {
                 oval(x, y, 4.0, 4.0, 0.0, 360.0);
@@ -210,7 +216,7 @@ pub(super) fn icon(painter: &egui::Painter, which: Icon, at: Rect, color: Color3
             path(&[[12.0, 10.0], [12.0, 14.5]], false);
             path(&[[12.0, 17.0], [12.0, 17.6]], false);
         }
-        Icon::EyeOff => {
+        Icon::Eye | Icon::EyeOff => {
             for sign in [-1.0, 1.0] {
                 let arc: Vec<[f32; 2]> = (0..=14)
                     .map(|i| {
@@ -221,12 +227,22 @@ pub(super) fn icon(painter: &egui::Painter, which: Icon, at: Rect, color: Color3
                 path(&arc, false);
             }
             oval(12.0, 12.0, 2.8, 2.8, 0.0, 360.0);
-            path(&[[4.0, 20.0], [20.0, 4.0]], false);
+            if which == Icon::EyeOff {
+                path(&[[4.0, 20.0], [20.0, 4.0]], false);
+            }
         }
         Icon::More => {
             for x in [6.0, 12.0, 18.0] {
                 painter.circle_filled(to(x, 12.0), 1.7 * scale, color);
             }
+        }
+        Icon::Home => {
+            path(&[[3.0, 12.0], [12.0, 4.0], [21.0, 12.0]], false);
+            path(&[[6.0, 10.0], [6.0, 20.0], [18.0, 20.0], [18.0, 10.0]], false);
+        }
+        Icon::Help => {
+            oval(12.0, 12.0, 9.5, 9.5, 0.0, 360.0);
+            painter.text(to(12.0, 12.0), Align2::CENTER_CENTER, "?", strong(14.0 * scale), color);
         }
         Icon::Close => {
             path(&[[6.0, 6.0], [18.0, 18.0]], false);
@@ -280,6 +296,28 @@ pub(super) fn icon(painter: &egui::Painter, which: Icon, at: Rect, color: Color3
     }
 }
 
+/// Gets the logo ready to be shown at any size.
+pub(super) fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = eframe::icon_data::from_png_bytes(crate::LOGO).unwrap_or_default();
+    let size = [icon.width as usize, icon.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+    let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    ctx.load_texture("logo", image, options)
+}
+
+/// The logo with the name of the program next to it, in the middle.
+pub(super) fn banner(ui: &mut Ui, logo: &egui::TextureHandle, size: f32) {
+    let name = ui.painter().layout_no_wrap("SeamCutter".to_owned(), strong(size * 0.6), TEXT);
+    let gap = size * 0.25;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::hover());
+    let left = rect.center().x - (size + gap + name.size().x) / 2.0;
+    let at = Rect::from_min_size(pos2(left, rect.top()), Vec2::splat(size));
+    let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(logo.id(), at, all, Color32::WHITE);
+    let text = pos2(at.right() + gap, rect.center().y - name.size().y / 2.0);
+    ui.painter().galley(text, name, TEXT);
+}
+
 /// A card that floats over the model.
 pub(super) fn card<R>(
     ctx: &egui::Context,
@@ -325,7 +363,7 @@ pub(super) fn icon_button(ui: &mut Ui, which: Icon, name: &str, enabled: bool) -
     r.on_hover_text(name)
 }
 
-/// Where the middle of the six tools on the left is, and how tall each of them.
+/// Where the middle of the tools on the left is, up to six, and how tall each is.
 /// In a low window they are smaller and stay below what is at the top.
 pub(super) fn rail_place(whole: Rect) -> (egui::Pos2, f32) {
     let (top, middle) = (whole.top() + 124.0, whole.center().y - 6.0);
@@ -383,6 +421,67 @@ pub(super) fn choices<T: PartialEq + Copy>(
     value: &mut T,
     list: &[(T, &str, &str)],
 ) -> bool {
+    choices_with(ui, value, list, 0.0, |_, _, _| {})
+}
+
+/// The same for joints, each with a picture of it from the side.
+pub(super) fn joints<K: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut K,
+    list: &[(K, &str, &str)],
+) -> bool {
+    choices_with(ui, value, list, 46.0, |painter, at, name| joint(painter, at, name))
+}
+
+/// Two parts with what joins them, a bit apart, on a grid of 60 by 40.
+fn joint(painter: &egui::Painter, at: Rect, name: &str) {
+    let scale = (at.width() / 60.0).min(at.height() / 40.0);
+    let to = |p: &[f32; 2]| at.center() + vec2(p[0] - 30.0, p[1] - 20.0) * scale;
+    let fill = |points: &[[f32; 2]], color: Color32| {
+        let list = points.iter().map(to).collect();
+        painter.add(Shape::convex_polygon(list, color, Stroke::NONE));
+    };
+    let block = |x: [f32; 2], y: [f32; 2], color: Color32| {
+        painter.rect_filled(Rect::from_min_max(to(&[x[0], y[0]]), to(&[x[1], y[1]])), 1.5, color);
+    };
+    let (upper, lower, hole) = (ACCENT, Color32::from_rgb(120, 146, 184), Color32::from_rgb(24, 27, 32));
+    let pin = Color32::from_rgb(226, 230, 236);
+    match name {
+        "Glue" => {
+            block([8.0, 52.0], [2.0, 18.5], upper);
+            block([8.0, 52.0], [21.5, 38.0], lower);
+        }
+        "Pegs" | "Dowels" => {
+            block([8.0, 52.0], [2.0, 15.0], upper);
+            block([8.0, 52.0], [22.0, 38.0], lower);
+            let loose = name == "Dowels";
+            for x in [19.0, 41.0] {
+                block([x - 4.0, x + 4.0], [21.9, 34.0], hole);
+                if loose {
+                    block([x - 4.0, x + 4.0], [6.0, 15.1], hole);
+                    block([x - 2.8, x + 2.8], [8.0, 30.0], pin);
+                } else {
+                    block([x - 2.8, x + 2.8], [14.0, 30.0], upper);
+                }
+            }
+        }
+        _ => {
+            block([8.0, 52.0], [2.0, 14.0], upper);
+            block([8.0, 52.0], [20.0, 38.0], lower);
+            fill(&[[15.0, 19.9], [45.0, 19.9], [41.5, 33.0], [18.5, 33.0]], hole);
+            fill(&[[17.0, 13.5], [43.0, 13.5], [39.5, 26.5], [20.5, 26.5]], upper);
+        }
+    }
+}
+
+/// `tall` is how much room the picture above each name has.
+fn choices_with<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    list: &[(T, &str, &str)],
+    tall: f32,
+    picture: impl Fn(&egui::Painter, Rect, &str),
+) -> bool {
     let gap = 5.0;
     let width = (ui.available_width() - gap * (list.len() - 1) as f32) / list.len() as f32;
     let mut changed = false;
@@ -390,7 +489,7 @@ pub(super) fn choices<T: PartialEq + Copy>(
         ui.spacing_mut().item_spacing.x = gap;
         for (item, name, hint) in list {
             let on = value == item;
-            let (rect, r) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+            let (rect, r) = ui.allocate_exact_size(vec2(width, 36.0 + tall), Sense::click());
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, *name));
             let fill = match (on, r.hovered() || r.has_focus()) {
                 (true, _) => CHOSEN,
@@ -400,7 +499,11 @@ pub(super) fn choices<T: PartialEq + Copy>(
             let edge = Stroke::new(1.5, if on { ACCENT } else { EDGE });
             ui.painter().rect(rect, 9.0, fill, edge, StrokeKind::Inside);
             let font = if on { strong(14.0) } else { plain(14.0) };
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, name, font, TEXT);
+            let mut above = rect.shrink(8.0);
+            above.max.y = above.min.y + tall - 6.0;
+            picture(ui.painter(), above, name);
+            let middle = rect.center() + vec2(0.0, tall / 2.0);
+            ui.painter().text(middle, Align2::CENTER_CENTER, name, font, TEXT);
             spot(ui, name, &r);
             if r.on_hover_text(*hint).clicked() && !on {
                 *value = *item;
@@ -492,6 +595,14 @@ pub(super) fn thin_line(ui: &mut Ui) {
 pub(super) fn fold(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) {
     let title = RichText::new(name).size(14.5).color(TEXT);
     let r = egui::CollapsingHeader::new(title).id_salt(name).show_unindented(ui, add);
+    spot(ui, name, &r.header_response);
+}
+
+/// The same, but opened or folded away if `open` says so.
+pub(super) fn fold_open(ui: &mut Ui, name: &str, open: Option<bool>, add: impl FnOnce(&mut Ui)) {
+    let title = RichText::new(name).size(14.5).color(TEXT);
+    let header = egui::CollapsingHeader::new(title).id_salt(name).open(open);
+    let r = header.show_unindented(ui, add);
     spot(ui, name, &r.header_response);
 }
 

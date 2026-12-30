@@ -1,5 +1,6 @@
-//! Reading and writing STL and 3MF files.
+//! Reading models, and writing STL and 3MF files.
 
+use crate::glb;
 use crate::mesh::Mesh;
 use crate::paint::{self, Paint};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,9 @@ pub struct Loaded {
     pub notes: Vec<String>,
     /// The color of each filament, if the file says.
     pub filaments: Vec<[u8; 3]>,
+    /// The color of each triangle of each part, if it came with a picture. It has
+    /// yet to be turned into filaments. Shapes then come at any size.
+    pub skins: Vec<Vec<[u8; 3]>>,
     /// SeamCutter wrote it, so its parts need no repair.
     pub own: bool,
 }
@@ -55,6 +59,8 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     // Go by content, since a wrong extension is common in downloads.
     if data.starts_with(b"PK") {
         read_3mf(&data, &stem)
+    } else if glb::is_glb(&data) {
+        glb::read(&data, &stem)
     } else {
         let mesh = read_stl(&data)?;
         Ok(Loaded { parts: vec![Part::new(stem, mesh)], ..Default::default() })
@@ -84,7 +90,7 @@ pub fn read_stl(data: &[u8]) -> Result<Mesh, String> {
             points
         }
         _ if text => read_ascii_stl(data)?,
-        _ => return Err("This doesn't look like a complete STL or 3MF file.".into()),
+        _ => return Err("This doesn't look like a complete STL, 3MF or GLB file.".into()),
     };
     if points.is_empty() {
         return Err("This STL file has no triangles in it.".into());
@@ -707,26 +713,35 @@ fn color_notes(used: &[bool; 256], filaments: &[[u8; 3]]) -> String {
 /// Writes all parts into one 3MF as separate, named objects. `filaments` are
 /// the colors that the slicer should show, if they are known.
 pub fn write_3mf(path: &Path, parts: &[Part], filaments: &[[u8; 3]]) -> Result<(), String> {
-    write_3mf_as(path, parts, filaments, false)
+    write_3mf_as(path, parts, filaments, &[], false)
 }
 
-/// The same. With `close_gaps`, the filaments in use are numbered from 1 on,
+/// The same. `order` has the numbers of all filaments in the order they are to
+/// be numbered in, unless they keep theirs. With `close_gaps`, the filaments in use are numbered from 1 on,
 /// whatever numbers are left out between them.
 pub fn write_3mf_as(
     path: &Path,
     parts: &[Part],
     filaments: &[[u8; 3]],
+    order: &[u8],
     close_gaps: bool,
 ) -> Result<(), String> {
     let mut used = filaments_of(parts);
     let mut number: [u8; 256] = std::array::from_fn(|n| n as u8);
     let mut filaments = filaments.to_vec();
+    if !order.is_empty() {
+        order.iter().zip(1..).for_each(|(&n, new)| number[n as usize] = new);
+        let before = used;
+        (0..256).for_each(|n| used[number[n] as usize] = before[n]);
+        filaments = order.iter().map_while(|&n| filaments.get(n as usize - 1).copied()).collect();
+    }
     if close_gaps {
         // A part that is painted all over may be made of one that isn't used.
-        number = [1; 256];
-        number[0] = 0;
         let old: Vec<usize> = (1..256).filter(|&n| used[n]).collect();
-        old.iter().zip(1..).for_each(|(&n, new)| number[n] = new);
+        let mut new = [1; 256];
+        new[0] = 0;
+        old.iter().zip(1..).for_each(|(&n, to)| new[n] = to);
+        number = number.map(|n| new[n as usize]);
         filaments = old.iter().map_while(|&n| filaments.get(n - 1).copied()).collect();
         used = std::array::from_fn(|n| (1..=old.len()).contains(&n));
     }
@@ -750,17 +765,25 @@ pub fn write_3mf_as(
             let value = new.as_deref().unwrap_or(value);
             format!("<metadata key=\"{}\" value=\"{}\"/>\n", escape(key), escape(value))
         };
+        // Slicers take the first filament for what has none, which may be
+        // another one here.
+        let first = |p: usize| {
+            let set = parts[p].settings.iter().any(|(key, _)| key == "extruder");
+            if set || number[1] == 1 { String::new() } else { entry("extruder", "1") }
+        };
         for (i, (name, set)) in objects.iter().enumerate() {
             config += &format!("<object id=\"{}\">\n", parts.len() + i + 1);
             config += &entry("name", name);
             let kept = |p: usize| parts[p].settings.iter().filter(|(key, _)| is_kept(key));
             kept(set[0]).for_each(|(key, value)| config += &entry(key, value));
+            config += &first(set[0]);
             for &p in set {
                 config += &format!("<part id=\"{}\" subtype=\"normal_part\">\n", p + 1);
                 config += &entry("name", &parts[p].name);
                 // On a part of its own it would block changes to the object.
                 if set.len() > 1 {
                     kept(p).for_each(|(key, value)| config += &entry(key, value));
+                    config += &first(p);
                 }
                 config += "</part>\n";
             }

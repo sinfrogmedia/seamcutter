@@ -24,7 +24,7 @@ impl App {
     pub(super) fn pick_file(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let picked = rfd::FileDialog::new()
             .set_parent(frame)
-            .add_filter("Models and projects", &["stl", "3mf", project::EXTENSION])
+            .add_filter("Models and projects", &["stl", "3mf", "glb", project::EXTENSION])
             .pick_file();
         if let Some(path) = picked {
             self.open_or_ask(ctx, path);
@@ -39,6 +39,10 @@ impl App {
         let at = whole.center();
         card(ctx, "welcome", Align2::CENTER_CENTER, at, vec2(32.0, 28.0), |ui| {
             ui.set_width(360.0);
+            banner(ui, &self.logo, 64.0);
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| note(ui, "Paint 3D models and slice them into printable pieces"));
+            ui.add_space(14.0);
             let list = [
                 (Section::Paint, "Seam Painter", "Give a model its colors, then cut it"),
                 (Section::Cut, "Seam Cutter", "Cut a model into pieces"),
@@ -47,12 +51,20 @@ impl App {
             ui.add_space(6.0);
             let paint = self.section == Section::Paint;
             title(ui, if paint { "Open a model to paint" } else { "Open a model to slice" });
-            note(ui, "Drop an STL or 3MF file anywhere in this window, or pick one.");
+            note(ui, "Drop an STL, 3MF or GLB file anywhere in this window, or pick one.");
             ui.add_space(6.0);
             if main_button(ui, "Open a file", true).clicked() {
                 self.pick_file(ctx, frame);
             }
-            let recent: Vec<_> = self.recent.iter().filter(|p| p.exists()).cloned().collect();
+            let projects = egui::Button::new("Your projects").min_size(vec2(ui.available_width(), 36.0));
+            let r = ui.add(projects);
+            spot(ui, "Your projects", &r);
+            if r.clicked() {
+                self.shelf.show(ctx);
+            }
+            // As many as there is room for below the rest.
+            let room = ((whole.height() - 480.0) / 40.0).max(0.0) as usize;
+            let recent: Vec<_> = self.recent.iter().filter(|p| p.exists()).take(room).cloned().collect();
             if !recent.is_empty() {
                 ui.add_space(10.0);
                 note(ui, "Opened before");
@@ -66,6 +78,10 @@ impl App {
                 }
             }
         });
+        self.version(ctx, whole);
+    }
+
+    pub(super) fn version(&mut self, ctx: &egui::Context, whole: Rect) {
         let at = pos2(whole.right() - MARGIN, whole.top() + MARGIN);
         card(ctx, "version", Align2::RIGHT_TOP, at, vec2(8.0, 5.0), |ui| self.updates.show(ui));
     }
@@ -86,17 +102,23 @@ impl App {
                     let label = egui::Label::new(name.color(TEXT)).truncate().selectable(false);
                     let r = ui.add(label);
                     if !star.is_empty() {
-                        r.on_hover_text("Not exported or saved yet");
+                        r.on_hover_text(match self.backup.ago() {
+                            Some(ago) => format!("Not saved yet, but autosaved {ago}"),
+                            None => "Not saved yet".into(),
+                        });
                     }
                 });
                 ui.add_space(8.0);
                 let paint = self.section == Section::Paint;
                 let back = !self.undo.is_empty() || self.editing.is_some();
+                let plate = self.panel == Panel::Export;
+                let back = if plate { !self.plate_undo[0].is_empty() } else { back };
                 let back = idle && if paint { self.paint_can(true) } else { back };
                 if icon_button(ui, Icon::Undo, "Undo", back).clicked() {
                     self.step(ctx, true);
                 }
                 let forth = !self.redo.is_empty() && self.editing.is_none();
+                let forth = if plate { !self.plate_undo[1].is_empty() } else { forth };
                 let forth = idle && if paint { self.paint_can(false) } else { forth };
                 if icon_button(ui, Icon::Redo, "Redo", forth).clicked() {
                     self.step(ctx, false);
@@ -113,6 +135,9 @@ impl App {
                     .layout(egui::Layout::top_down(egui::Align::Min))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| self.steps_menu(ui));
+                if icon_button(ui, Icon::Help, "Keys and mouse (F1)", true).clicked() {
+                    self.help = true;
+                }
             });
         });
 
@@ -170,6 +195,9 @@ impl App {
         if item(ui, "Open…", "Ctrl+O") {
             self.pick_file(&ctx, frame);
         }
+        if item(ui, "Projects", "") {
+            self.shelf.show(&ctx);
+        }
         if item(ui, "Save project", "Ctrl+S") {
             self.save_project(&ctx, frame, false);
         }
@@ -178,6 +206,9 @@ impl App {
         }
         if item(ui, "Export pieces", "Ctrl+E") {
             self.show_panel(Panel::Export);
+        }
+        if item(ui, "Keys and mouse", "F1") {
+            self.help = true;
         }
         let recent: Vec<_> = self.recent.iter().filter(|p| p.exists()).take(5).cloned().collect();
         if !recent.is_empty() {
@@ -245,17 +276,9 @@ impl App {
                 (
                     Panel::Slice(Tool::Around),
                     Icon::Around,
-                    "Around",
-                    "Slice along the edge of a color, or around a limb",
+                    "Detach",
+                    "Take off a head, an arm, a foot or whole colors",
                 ),
-                (
-                    Panel::Slice(Tool::Plug),
-                    Icon::Plug,
-                    "Plug-in",
-                    "Take out an eye, a badge or a hat as a piece that plugs in",
-                ),
-                (Panel::Key, Icon::Key, "Key", "Place keys on the seam by hand"),
-                (Panel::Colors, Icon::Colors, "Colors", "Separate colors without a seam"),
             ] {
                 if tool_button(ui, tall, icon, name, hint, self.panel == panel).clicked() {
                     wanted = Some(panel);
@@ -271,7 +294,7 @@ impl App {
     fn dots(&self, piece: &Piece) -> Vec<Color32> {
         if self.true_colors && self.project.colored() {
             let color = |n: &u8| to_color32(self.project.filament_color(*n));
-            piece.filaments().iter().take(5).map(color).collect()
+            self.project.sorted(piece.filaments()).iter().take(5).map(color).collect()
         } else {
             vec![to_color32(PALETTE[piece.color % PALETTE.len()])]
         }
@@ -301,7 +324,13 @@ impl App {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.set_width(180.0);
-                        note(ui, "Pull apart");
+                        ui.horizontal(|ui| {
+                            note(ui, "Pull apart");
+                            if self.project.colored() {
+                                let right = egui::Layout::right_to_left(egui::Align::Center);
+                                ui.with_layout(right, |ui| self.colors_switch(ui));
+                            }
+                        });
                         ui.spacing_mut().slider_width = 172.0;
                         let slider = egui::Slider::new(&mut self.apart, 0.0..=1.5)
                             .show_value(false)
@@ -318,6 +347,25 @@ impl App {
         });
         if let Some(piece) = wanted {
             self.select(piece);
+        }
+    }
+
+    /// Shows the pieces in the colors of their filaments, or in one each.
+    fn colors_switch(&mut self, ui: &mut egui::Ui) {
+        let (rect, r) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
+        let on = self.true_colors;
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Filament colors")
+        });
+        spot(ui, "filament colors", &r);
+        if r.hovered() || r.has_focus() {
+            ui.painter().rect_filled(rect, 6.0, RAISED);
+        }
+        let at = Rect::from_center_size(rect.center(), egui::Vec2::splat(18.0));
+        icon(ui.painter(), Icon::Colors, at, if on { ACCENT } else { MUTED });
+        let hint = if on { "Show every piece in a color of its own" } else { "Show the filament colors" };
+        if r.on_hover_text(hint).clicked() {
+            self.true_colors = !on;
         }
     }
 
@@ -340,7 +388,7 @@ impl App {
         let left = 16.0 + dots.len() as f32 * 15.0;
         // Long names are cut off, and shown in full when pointed at.
         let text = name.size().x.max(size.size().x).min(260.0);
-        let full = vec2(left + text + 52.0, 60.0);
+        let full = vec2(left + text + 84.0, 60.0);
         let (rect, r) = ui.allocate_exact_size(full, Sense::click());
         r.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, on, &piece.name)
@@ -357,7 +405,9 @@ impl App {
         let clip = Rect::from_min_size(rect.min + vec2(left, 0.0), vec2(text + 4.0, rect.height()));
         let painter = painter.with_clip_rect(clip.intersect(ui.clip_rect()));
         let ink = |c: Color32| c.gamma_multiply(faded);
-        painter.galley(rect.min + vec2(left, 10.0), name, ink(TEXT));
+        if self.naming.as_ref().is_none_or(|n| n.mark != piece.mark) {
+            painter.galley(rect.min + vec2(left, 10.0), name, ink(TEXT));
+        }
         painter.galley(rect.min + vec2(left, 32.0), size, ink(color));
 
         let menu_at = Rect::from_center_size(rect.right_center() - vec2(24.0, 0.0), vec2(32.0, 32.0));
@@ -366,8 +416,33 @@ impl App {
         if more.hovered() {
             ui.painter().rect_filled(menu_at, 8.0, EDGE);
         }
-        let which = if piece.visible { Icon::More } else { Icon::EyeOff };
-        icon(ui.painter(), which, menu_at.shrink(6.0), MUTED);
+        icon(ui.painter(), Icon::More, menu_at.shrink(6.0), MUTED);
+        let eye_at = menu_at.translate(vec2(-33.0, 0.0));
+        let eye = ui.interact(eye_at, r.id.with("eye"), Sense::click());
+        let (which, hint) = match piece.visible {
+            true => (Icon::Eye, "Hide it"),
+            false => (Icon::EyeOff, "Show it again"),
+        };
+        eye.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+        spot(ui, &format!("eye {index}"), &eye);
+        if eye.hovered() {
+            ui.painter().rect_filled(eye_at, 8.0, EDGE);
+        }
+        let color = if piece.visible { MUTED } else { ACCENT };
+        icon(ui.painter(), which, eye_at.shrink(6.0), color);
+        if eye.on_hover_text(hint).clicked() {
+            let piece = &mut self.project.pieces[index];
+            piece.visible = !piece.visible;
+            return false;
+        }
+        if self.naming.as_ref().is_some_and(|n| n.mark == piece.mark) {
+            self.name_field(ui, index, clip);
+            return false;
+        }
+        if r.double_clicked() {
+            let (mark, text) = (piece.mark, piece.name.clone());
+            self.naming = Some(Naming { mark, text, fresh: true });
+        }
         let mut picked = r.clicked();
         for popup in [Popup::menu(&more), Popup::context_menu(&r)] {
             popup
@@ -376,8 +451,71 @@ impl App {
                 .show(|ui| picked |= self.piece_menu(ui, index));
         }
         let name = &self.project.pieces[index].name;
-        r.on_hover_text(name);
+        r.on_hover_text(format!("{name}\nDouble-click to rename it"));
         picked
+    }
+
+    /// Typing a name right on the piece, with some that would fit above it.
+    fn name_field(&mut self, ui: &mut egui::Ui, index: usize, at: Rect) {
+        let piece = &self.project.pieces[index];
+        let ideas = self.name_ideas(piece);
+        let Some(mut naming) = self.naming.take() else { return };
+        let field_at = Rect::from_min_size(at.min + vec2(-6.0, 5.0), vec2(at.width() + 6.0, 26.0));
+        let field = egui::TextEdit::singleline(&mut naming.text)
+            .font(strong(14.5))
+            .margin(egui::Margin::symmetric(6, 3));
+        let r = ui.put(field_at, field);
+        spot(ui, "name", &r);
+        if std::mem::take(&mut naming.fresh) {
+            r.request_focus();
+            // All of it, so that typing takes its place.
+            let mut state = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+            let end = egui::text::CCursor::new(naming.text.chars().count());
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), r.id);
+        }
+        let mut done = false;
+        let mut over = field_at;
+        if !ideas.is_empty() {
+            let area = egui::Area::new(egui::Id::unique("name ideas"))
+                .order(egui::Order::Foreground)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(at.left_top() - vec2(12.0, 14.0))
+                .show(ui.ctx(), |ui| {
+                    let edge = Stroke::new(1.0, EDGE);
+                    egui::Frame::new().fill(CARD).stroke(edge).corner_radius(10).inner_margin(6).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for idea in ideas {
+                                let r = button(ui, &idea, true);
+                                spot(ui, &format!("idea {idea}"), &r);
+                                if r.clicked() {
+                                    (naming.text, done) = (idea, true);
+                                }
+                            }
+                        });
+                    });
+                });
+            over = over.union(area.response.rect);
+        }
+        let (escape, enter, away) = ui.input(|i| {
+            let away = i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| !over.contains(p));
+            (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter), away)
+        });
+        if escape {
+            return;
+        }
+        if !(done || enter || away || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab)))) {
+            self.naming = Some(naming);
+            return;
+        }
+        let name = naming.text.trim();
+        let piece = &mut self.project.pieces[index];
+        if !name.is_empty() && piece.name != name {
+            piece.name = name.to_owned();
+            self.project.version = next_id();
+        }
     }
 
     fn piece_menu(&mut self, ui: &mut egui::Ui, index: usize) -> bool {
@@ -386,7 +524,10 @@ impl App {
         let Some(piece) = self.project.pieces.get_mut(index) else { return false };
         note(ui, "Name");
         let margin = egui::Margin::symmetric(8, 7);
-        ui.add(egui::TextEdit::singleline(&mut piece.name).desired_width(230.0).margin(margin));
+        let field = egui::TextEdit::singleline(&mut piece.name).desired_width(230.0).margin(margin);
+        if ui.add(field).changed() {
+            self.project.version = next_id();
+        }
         let mut picked = false;
         let name = if piece.visible { "Hide" } else { "Show" };
         let r = menu_item(ui, name, true);
@@ -425,18 +566,42 @@ impl App {
         if self.busy.is_none() && self.toast.is_none() && self.warnings.is_empty() {
             return;
         }
-        let empty = self.project.pieces.is_empty();
+        let empty = self.project.pieces.is_empty() || self.shelf.open;
         let middle = if empty { whole.center().x } else { stage::clear_part(whole).center().x };
         // Narrow windows have the sections there.
-        let top = if whole.width() > 1180.0 || empty { 76.0 } else { 124.0 };
+        let top = if whole.width() > NARROW || empty { 76.0 } else { 124.0 };
         let at = pos2(middle, whole.top() + top);
         card(ctx, "messages", Align2::CENTER_TOP, at, vec2(16.0, 10.0), |ui| {
             ui.set_max_width(480.0);
             if let Some(busy) = &self.busy {
+                let (done, since) = (busy.job.done(), busy.since.elapsed().as_secs_f32());
+                let stopping = busy.job.stopped();
+                let mut stop = false;
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(busy);
+                    ui.label(if stopping { "Stopping…" } else { &busy.label });
+                    // Not for what is over in a moment.
+                    if since < 0.6 || !busy.can_stop {
+                        return;
+                    }
+                    if done > 0.0 {
+                        ui.add_space(6.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(150.0, 8.0), Sense::hover());
+                        let now = ui.ctx().animate_value_with_time(egui::Id::unique("job done"), done, 0.4);
+                        ui.painter().rect_filled(rect, 4.0, EDGE);
+                        let full = Rect::from_min_size(rect.min, vec2((150.0 * now).max(8.0), 8.0));
+                        ui.painter().rect_filled(full, 4.0, ACCENT);
+                    }
+                    if since > 3.0 {
+                        ui.label(RichText::new(format!("{since:.0} s")).color(MUTED));
+                    }
+                    let r = button(ui, "Cancel", !stopping).on_hover_text("Leaves everything as it was");
+                    spot(ui, "cancel job", &r);
+                    stop = r.clicked();
                 });
+                if stop {
+                    self.stop();
+                }
                 return;
             }
             if let Some(toast) = &self.toast {

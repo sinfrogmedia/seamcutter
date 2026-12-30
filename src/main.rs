@@ -5,16 +5,26 @@ mod app;
 #[cfg(debug_assertions)]
 mod autopilot;
 mod view;
+mod walls;
 
 use eframe::egui;
 
 /// The window's title, and what the settings are kept under.
 const NAME: &str = if cfg!(feature = "staging") { "SeamCutter Staging" } else { "SeamCutter" };
 
+/// Scripted runs keep their own settings, apart from the user's.
+fn storage_name() -> &'static str {
+    if cfg!(debug_assertions) { "SeamCutter test" } else { NAME }
+}
+
+/// The logo, 256 pixels wide and high.
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+
 fn main() -> eframe::Result {
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut window = egui::ViewportBuilder::default()
         .with_title(NAME)
+        .with_icon(eframe::icon_data::from_png_bytes(LOGO).unwrap_or_default())
         .with_inner_size([1360.0, 860.0])
         .with_min_inner_size([900.0, 600.0])
         .with_drag_and_drop(true);
@@ -36,8 +46,6 @@ fn main() -> eframe::Result {
                 .with_decorations(std::env::var_os("SEAMCUTTER_LIVE").is_some());
         }
     }
-    // Scripted runs keep their own settings, apart from the user's.
-    let name = if cfg!(debug_assertions) { "SeamCutter test" } else { NAME };
     let options = eframe::NativeOptions {
         viewport: window,
         depth_buffer: 24,
@@ -48,7 +56,7 @@ fn main() -> eframe::Result {
     // A file dropped on the program's icon arrives as the first argument.
     let file = std::env::args_os().nth(1).map(Into::into);
     eframe::run_native(
-        name,
+        storage_name(),
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, file)?))),
     )

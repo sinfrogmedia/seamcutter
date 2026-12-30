@@ -227,3 +227,18 @@ fn points_can_be_added_on_the_line() {
         assert_eq!(ring.points[4], at);
     }
 }
+
+#[test]
+fn straight_lines_never_cross_themselves() {
+    // Their ends run on in the same direction, so rounding decides on which
+    // side of each other the pieces seem to be.
+    for i in 0..500 {
+        let t = i as f64;
+        let a = ((t * 7.13).sin() * 40.0 - 50.0, (t * 3.77).cos() * 40.0);
+        let b = ((t * 5.31).cos() * 40.0 + 50.0, (t * 2.19).sin() * 40.0);
+        assert!(front(&[a, b]).path(150.0).is_ok(), "{a:?} to {b:?}");
+    }
+    // What really crosses is still found.
+    let knot = [(-20.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, -20.0)];
+    assert!(front(&knot).path(150.0).is_err());
+}

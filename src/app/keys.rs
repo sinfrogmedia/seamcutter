@@ -60,7 +60,7 @@ impl App {
                     (det != 0.0 && u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| f.dot(q))
                 };
                 let t = film.tris.iter().filter_map(cross).min_by(f64::total_cmp)?;
-                Some((from + way * t, film.up))
+                Some((from + way * t, film.ends[0].1))
             }
             Tool::Plug => None,
         }
@@ -85,7 +85,7 @@ impl App {
                 f.normal()
             }
             _ => match self.film.last() {
-                Some((_, film)) => film.up,
+                Some((_, film)) => film.ends[0].1,
                 None => return,
             },
         };

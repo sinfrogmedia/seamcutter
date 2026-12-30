@@ -56,7 +56,7 @@ impl App {
 
     /// Which colors stay whole when the seam is cut, within the seam's card.
     pub(super) fn color_sides(&mut self, ui: &mut egui::Ui) {
-        let used = colors_in(&self.object());
+        let used = self.project.sorted(colors_in(&self.object()));
         self.color_list(ui, &used, true);
         let some = !self.picked.is_empty();
         note(ui, if some { "Send the ticked colors to:" } else { "Tick colors, then choose where they go." });
@@ -86,47 +86,72 @@ impl App {
         row(ui, r, &mut self.setup.paint_depth);
     }
 
-    /// The card for taking colors apart without a seam.
-    pub(super) fn colors_panel(&mut self, ui: &mut egui::Ui) {
-        title(ui, "Separate by color");
-        let set = self.object();
-        let used = colors_in(&set);
-        if set.is_empty() {
-            note(ui, "Pick a piece at the bottom first.");
+    /// Whether every spot of some colors is to come off, without a seam.
+    pub(super) fn every_spot(&self) -> bool {
+        self.panel == Panel::Slice(Tool::Around)
+            && self.search.each_spot
+            && (self.setup.around.way == Way::Sort || self.too_complex())
+            && colors_in(&self.object()).len() > 1
+    }
+
+    pub(super) fn spots_ticked(&self) -> bool {
+        self.every_spot() && !self.picked.is_empty()
+    }
+
+    /// Lets go of what is known for finding parts. It is found again when it
+    /// is needed.
+    pub(super) fn forget_parts(&mut self) {
+        self.around.forget();
+        self.trail.forget();
+        self.film.forget();
+        self.ghost.forget();
+        self.search.keep(|_| false);
+    }
+
+    /// All that is left to do on a model that is too complex for the rest.
+    pub(super) fn only_spots(&mut self, ui: &mut egui::Ui) {
+        if colors_in(&self.object()).len() > 1 {
+            self.search.each_spot = true;
+            thin_line(ui);
+            self.spots_panel(ui);
+        }
+    }
+
+    /// Taking colors off without a seam.
+    pub(super) fn spots_panel(&mut self, ui: &mut egui::Ui) {
+        note(ui, "Tick the colors that should come off, all of their spots together.");
+        let before = self.picked.len();
+        let used = self.project.sorted(colors_in(&self.object()));
+        self.color_list(ui, &used, false);
+        if self.picked.len() > before {
+            self.drop_picks();
+        }
+        self.depth_row(ui);
+        let can = self.busy.is_none() && self.object().iter().any(Piece::painted);
+        let split = button(ui, "Make one piece of each color", can)
+            .on_hover_text("They stay one object, so a slicer keeps them in place")
+            .on_disabled_hover_text("Each color is a piece of its own already");
+        if split.clicked() {
+            self.act(&ui.ctx().clone(), "Splitting by color…", Action::SplitColors);
+        }
+    }
+
+    /// Takes the place of the button that slices.
+    pub(super) fn spots_button(&mut self, ui: &mut egui::Ui) {
+        let used = self.project.sorted(colors_in(&self.object()));
+        let some = !self.picked.is_empty() && self.picked.len() < used.len();
+        if !main_button(ui, "Take off ticked colors", some && self.busy.is_none()).clicked() {
             return;
         }
-        if used.len() < 2 {
-            note(ui, "This piece has only one color. Pick another one at the bottom.");
-        } else {
-            note(ui, "Tick the colors that should come off as an object of their own.");
-            self.color_list(ui, &used, false);
-            self.depth_row(ui);
-            let idle = self.busy.is_none();
-            let ready = !self.picked.is_empty() && self.picked.len() < used.len() && idle;
-            let ctx = ui.ctx().clone();
-            if main_button(ui, "Take off ticked colors", ready).clicked() {
-                let picked = std::mem::take(&mut self.picked);
-                let rest = used.iter().copied().filter(|n| !picked.contains(n)).collect();
-                let short = |n: &u8| {
-                    let name = self.project.filament_name(*n);
-                    name.split(" (").next().unwrap_or_default().to_owned()
-                };
-                let name = picked.iter().map(short).collect::<Vec<_>>().join(" + ");
-                let groups = vec![(name, picked), ("rest".to_owned(), rest)];
-                self.act(&ctx, "Separating colors…", Action::SeparateColors(groups));
-            }
-            let can = idle && set.iter().any(Piece::painted);
-            let split = button(ui, "Make one piece of each color", can);
-            if split
-                .on_hover_text("They stay one object, so a slicer keeps them in place")
-                .on_disabled_hover_text("Each color is a piece of its own already")
-                .clicked()
-            {
-                self.act(&ctx, "Splitting by color…", Action::SplitColors);
-            }
-        }
-        thin_line(ui);
-        let hint = "Off: every piece gets a color of its own";
-        tick(ui, &mut self.true_colors, "Show filament colors", hint);
+        // They stay ticked if this is stopped or doesn't work.
+        let picked = self.picked.clone();
+        let rest = used.iter().copied().filter(|n| !picked.contains(n)).collect();
+        let short = |n: &u8| {
+            let name = self.project.filament_name(*n);
+            name.split(" (").next().unwrap_or_default().to_owned()
+        };
+        let name = picked.iter().map(short).collect::<Vec<_>>().join(" + ");
+        let groups = vec![(name, picked), ("rest".to_owned(), rest)];
+        self.act(&ui.ctx().clone(), "Separating colors…", Action::SeparateColors(groups));
     }
 }

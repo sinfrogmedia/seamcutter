@@ -4,24 +4,27 @@
 
 use super::look::*;
 use super::stage::line;
-use super::steps::SMOOTH;
+use super::steps::{SMOOTH, join_of};
 use super::*;
 use crate::view::{Projector, Scene, vertex};
 use eframe::egui::{Pos2, Rect, Sense, Stroke, Vec2};
 use seamcutter::apart;
-use seamcutter::around::Film;
+use seamcutter::around::{self, Film, Ghost, Join};
 use seamcutter::plug::{self, Plug};
 
 /// The pieces, the points and whether they close.
 pub(super) type TrailKey = (Vec<u64>, Vec<DVec3>, bool);
 pub(super) type FilmKey = (Vec<u64>, Vec<DVec3>);
+pub(super) type GhostKey = (Vec<u64>, Vec<DVec3>, Join);
+/// One for each line.
+pub(super) type GhostView = Vec<Ghost>;
 pub(super) type PlugKey = (Vec<u64>, Vec<DVec3>, Plug);
 
 /// The sheet that a line spans, to be shown.
 pub(super) struct FilmView {
     pub tris: Vec<[DVec3; 3]>,
-    pub up: DVec3,
-    pub middle: DVec3,
+    /// The middle of each line, and which way is up there.
+    pub ends: Vec<(DVec3, DVec3)>,
 }
 
 pub(super) struct PlugView {
@@ -71,6 +74,11 @@ impl App {
         if !wanted || self.busy.is_some() {
             return;
         }
+        // Splitting colors takes all the memory it can get, and no lines.
+        if self.spots_ticked() {
+            self.forget_parts();
+            return;
+        }
         let set = self.object();
         if set.is_empty() {
             return;
@@ -99,11 +107,31 @@ impl App {
         }
         let Some(line) = self.lasso_line().cloned() else { return };
         if self.setup.tool == Tool::Around {
-            let key = (ids, line.points.clone());
+            if let Some(join) = join_of(&self.setup) {
+                let key = (ids.clone(), line.trail(), join);
+                let (a, line) = (around.clone(), line.clone());
+                self.ghost.ask(ctx, &key, move || {
+                    let show = |line: Loop| match join {
+                        Join::Recess(r) if line.exact() => {
+                            apart::preview(&a.skin, &line, &r).unwrap_or_default()
+                        }
+                        _ => around::ghost(&a.skin, &Film::new(&a.skin, &line, SMOOTH), &join),
+                    };
+                    line.each().map(show).collect()
+                });
+            }
+            let key = (ids, line.trail());
             self.film.ask(ctx, &key, move || {
                 let film = Film::new(&around.skin, &line, SMOOTH);
-                let tris = film.triangles();
-                FilmView { middle: tris[0][0], tris, up: film.up }
+                let mut tris = film.triangles();
+                let mut ends = vec![(tris[0][0], film.up)];
+                for l in &line.apart {
+                    let film = Film::new(&around.skin, l, SMOOTH);
+                    let more = film.triangles();
+                    ends.push((more[0][0], film.up));
+                    tris.extend(more);
+                }
+                FilmView { ends, tris }
             });
         } else {
             let plug = self.setup.plug;
@@ -119,6 +147,53 @@ impl App {
     /// Whether the line is finished and has been laid over the model.
     pub(super) fn lasso_ready(&self) -> bool {
         self.known().is_some() && self.lasso_line().is_some()
+    }
+
+    /// What is wrong with the joint's size, once that is known.
+    pub(super) fn joint_trouble(&self) -> Option<String> {
+        let line = self.lasso_line()?;
+        if line.area.is_none() {
+            return self.trouble_at(0);
+        }
+        // Those are told in the list of what comes off.
+        let glued: Vec<bool> = line.each().map(|l| l.glue).collect();
+        let count = (0..glued.len()).filter(|&i| !glued[i] && self.trouble_at(i).is_some()).count();
+        match count {
+            0 => None,
+            1 => Some("One part has a problem with this. See the list above.".into()),
+            n => Some(format!("{n} parts have a problem with this. See the list above.")),
+        }
+    }
+
+    /// The same for one of the lines, in a few words.
+    pub(super) fn trouble_short(&self, index: usize) -> Option<String> {
+        self.trouble_at(index)?;
+        let ghost = self.ghost.last()?.1.get(index)?;
+        Some(match (ghost.fits, ghost.only) {
+            (true, Some(deep)) if deep >= 0.5 => format!("Only {deep:.1} mm fit"),
+            (true, _) => "No flat end fits".into(),
+            _ if self.setup.recessed => "No room for it".into(),
+            _ => "Not all pegs fit".into(),
+        })
+    }
+
+    /// The same for one of the lines.
+    pub(super) fn trouble_at(&self, index: usize) -> Option<String> {
+        let join = join_of(&self.setup)?;
+        let (key, ghosts) = self.ghost.last()?;
+        let same = key.2 == join && self.lasso_line().is_some_and(|l| l.trail() == key.1);
+        let ghost = ghosts.get(index).filter(|_| same)?;
+        match (ghost.fits, ghost.only) {
+            (true, None) => None,
+            (true, Some(deep)) if deep < 0.5 => {
+                Some("There is no room for a flat end here. Part of it follows the seam.".into())
+            }
+            (true, Some(deep)) => Some(format!("Only {deep:.1} mm of this depth fit into the model.")),
+            _ if self.setup.recessed => {
+                Some("There is no room for this inside the model. Try less depth, or glue.".into())
+            }
+            _ => Some("Not all pegs fit inside the model. Try thinner or shorter ones, or glue.".into()),
+        }
     }
 
     pub(super) fn lasso_hint(&self) -> &'static str {
@@ -143,15 +218,20 @@ impl App {
             Way::Points => "Click the first point again, or press Enter, to close the line",
             Way::Stroke => "Drag one stroke across the part to go around · Right-drag to turn",
             Way::Circle => "Press on the middle and drag outward · Drag beside the model to turn",
+            Way::Sort => "Click a colored area · Ctrl+click to add more · Drag to turn · Scroll to zoom",
             _ => "Drag to turn · Shift-drag to move · Scroll to zoom",
         }
     }
 
     /// Controls for how the line is made.
     pub(super) fn lasso_panel(&mut self, ui: &mut egui::Ui) {
-        let Some(around) = self.known().cloned() else {
+        let around = self.known().cloned();
+        if let Some(around) = &around {
+            self.search.edges = !around.loops.is_empty();
+        } else if !self.spots_ticked() {
             if self.too_complex() {
-                note(ui, "This model is too complex to go around. Try a flat or drawn seam.");
+                note(ui, "This model is too complex to find parts on. Try a flat or drawn seam.");
+                self.only_spots(ui);
             } else {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -159,7 +239,7 @@ impl App {
                 });
             }
             return;
-        };
+        }
         let around_tool = self.setup.tool == Tool::Around;
         let corners = self.setup.corners;
         let several = colors_in(&self.object()).len() > 1;
@@ -172,7 +252,7 @@ impl App {
         let points = (Way::Points, "Points", "Click points where the line should run");
         let stroke = (Way::Stroke, "Stroke", "One stroke across a limb goes all the way around it");
         let circle = (Way::Circle, "Circle", "An even circle on the surface");
-        let edges = !around.loops.is_empty();
+        let edges = self.search.edges;
         let rows = match (around_tool, several, edges) {
             (true, true, true) => vec![vec![part, brush, sort], vec![border, stroke, points]],
             (true, true, false) => vec![vec![part, brush, sort], vec![stroke, points]],
@@ -192,6 +272,9 @@ impl App {
             (_, Way::Brush) if lasso.dabs.is_empty() => {
                 "Paint over what should come off. It doesn't have to be neat."
             }
+            (true, Way::Sort) if !lasso.picks.is_empty() => {
+                "What is lit up comes off. Ctrl+click adds an area or takes it out again."
+            }
             (true, _) if around_tool => "The green sheet shows where it comes apart.",
             (true, _) => "The green outline shows the body that goes into the model.",
             (_, Way::Border) => "Click one of the white edges between two colors.",
@@ -204,8 +287,7 @@ impl App {
             (_, Way::Part) => "Click the part that should come off, such as an arm or a head.",
             (_, Way::Brush) => "Go on painting, or let the app find the edge.",
             (_, Way::Sort) => {
-                "Click a colored area to take it off by itself, or send colors to each piece. Leave \
-                 those that are on both on Either."
+                "Click a colored area to take it off. Ctrl+click others to take them off, too."
             },
         };
         let found = matches!(lasso.way, Way::Part | Way::Brush | Way::Sort);
@@ -228,13 +310,16 @@ impl App {
             let mut n = corners;
             if stepper(ui, "Points", hint, &mut n, 3..=40) {
                 self.setup.corners = n;
-                self.recount(&around, n);
+                if let Some(around) = &around {
+                    self.recount(around, n);
+                }
             }
         }
-        if recount {
+        if let Some(around) = around.filter(|_| recount) {
             self.lay_circle(&around);
         }
         let sorting = !self.setup.sorted.is_empty();
+        let ticked = self.every_spot() && !self.picked.is_empty();
         let mut again = false;
         let Some(lasso) = self.setup.lasso_mut() else { return };
         ui.horizontal(|ui| {
@@ -242,6 +327,8 @@ impl App {
             let some = lasso.border.is_some()
                 || !lasso.knots.is_empty()
                 || !lasso.dabs.is_empty()
+                || !lasso.picks.is_empty()
+                || ticked
                 || sorting;
             if button(ui, "Start over", some).clicked() {
                 lasso.clear();
@@ -255,7 +342,7 @@ impl App {
             }
             let line = match (&lasso.border, &lasso.circle) {
                 // Points only make one line.
-                (Some(border), _) if border.also.is_empty() => Some(&border.points),
+                (Some(border), _) if border.also.is_empty() && border.apart.is_empty() => Some(&border.points),
                 (_, Some(_)) if lasso.closed => Some(&lasso.knots),
                 _ => None,
             };
@@ -271,10 +358,13 @@ impl App {
                 (lasso.border, lasso.circle, lasso.way) = (None, None, Way::Points);
                 lasso.dabs.clear();
                 lasso.spots.clear();
+                lasso.picks.clear();
+                lasso.glue.clear();
             }
         });
         if again {
             self.setup.sorted.clear();
+            self.picked.clear();
             self.search.clicked = None;
         }
     }
@@ -334,16 +424,25 @@ impl App {
                 let (from, to) = projector.ray(at);
                 apart::color_at(&around.skin, from - offset, to - offset)
             });
-            let Some((point, color)) = found else { return (taken, false) };
+            let Some((tri, point, color)) = found else { return (taken, false) };
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if clicked.is_some() {
-                match apart::area(&around.skin, point, color) {
-                    Ok(line) => {
-                        lasso.border = Some(line);
-                        self.setup.sorted.clear();
-                    }
-                    Err(why) => self.say(ui.ctx(), why, BAD),
+                // Clicking an area once more takes it out again.
+                let key = (around.ids.clone(), lasso.picks.clone());
+                let known = self.search.picked.get(&key).and_then(|v| v.what.owner.get(tri));
+                let on = known.filter(|n| **n > 0).map(|n| *n as usize - 1);
+                if !ui.input(|i| i.modifiers.command) {
+                    lasso.picks = vec![(point, color)];
+                } else if let Some(i) = on {
+                    lasso.picks.remove(i);
+                } else {
+                    lasso.picks.push((point, color));
                 }
+                lasso.border = None;
+                self.search.fold = Some(false);
+                self.search.each_spot = false;
+                self.picked.clear();
+                self.setup.sorted.clear();
             }
             return (taken, true);
         }
@@ -481,8 +580,19 @@ impl App {
             return None;
         }
         let (_, film) = self.film.last()?;
-        let way = if self.setup.joint.flip { -film.up } else { film.up };
-        Some((film.middle + offset, way))
+        // At the first part that gets the joint.
+        let index = self.lasso_line()?.each().position(|l| !l.glue)?;
+        let &(middle, up) = film.ends.get(index)?;
+        let mut way = if self.setup.joint.flip { -up } else { up };
+        // Where it goes in is known once it has been worked out.
+        if let Some((key, ghosts)) = self.ghost.last()
+            && let Some(ghost) = ghosts.get(index)
+            && self.lasso_line().is_some_and(|l| l.trail() == key.1)
+            && matches!(key.2, Join::Recess(r) if r.flip == self.setup.joint.flip)
+        {
+            way = ghost.way.unwrap_or(way);
+        }
+        Some((middle + offset, way))
     }
 
     /// Lets the points of a line be dragged over the surface and removed.
@@ -545,6 +655,21 @@ impl App {
                     let tris = film.tris.iter().flatten().map(|p| vertex(*p + offset, glass));
                     scene.top_glass.extend(tris);
                 }
+                // While its size changes the last one stays until the next is there.
+                if let (Some(join), Some((key, ghosts))) = (join_of(&self.setup), self.ghost.last())
+                    && std::mem::discriminant(&key.2) == std::mem::discriminant(&join)
+                    && let Some(own) = self.lasso_line().filter(|l| l.trail() == key.1)
+                {
+                    let glued = std::iter::once(own.glue).chain(own.apart.iter().map(|l| l.glue));
+                    for (ghost, _) in ghosts.iter().zip(glued).filter(|(_, glued)| !glued) {
+                        let [r, g, b] = if ghost.fits { [1.0, 0.72, 0.3] } else { [1.0, 0.3, 0.25] };
+                        let tris = ghost.tris.iter().flatten();
+                        scene.top_glass.extend(tris.map(|p| vertex(*p + offset, [r, g, b, 0.13])));
+                        for [a, b2] in &ghost.lines {
+                            line(&mut scene.top_lines, *a + offset, *b2 + offset, [r, g, b, 0.95]);
+                        }
+                    }
+                }
             } else if let Some((_, view)) = self.plug_view.last() {
                 for [a, b] in &view.lines {
                     line(&mut scene.top_lines, *a + offset, *b + offset, [0.35, 1.0, 0.45, 0.6]);
@@ -584,7 +709,9 @@ impl App {
         };
         let green = Color32::from_rgb(90, 255, 115);
         if let Some(l) = self.lasso_line() {
-            std::iter::once(l).chain(&l.also).for_each(|l| draw(l, true, green, 3.0));
+            for l in std::iter::once(l).chain(&l.apart) {
+                std::iter::once(l).chain(&l.also).for_each(|l| draw(l, true, green, 3.0));
+            }
         } else if !lasso.knots.is_empty() {
             if let Some((_, trail)) = self.trail.last().filter(|(k, _)| k.1.len() > 1) {
                 draw(trail, false, green, 3.0);
@@ -627,7 +754,11 @@ impl App {
                     let points: Vec<DVec3> = twin.points.iter().map(|p| m.point(*p)).collect();
                     self.draw_mirrored(painter, projector, &points, offset);
                 }
-                None => self.draw_mirrored(painter, projector, &line.points, offset),
+                None => {
+                    for l in std::iter::once(line).chain(&line.apart) {
+                        self.draw_mirrored(painter, projector, &l.points, offset);
+                    }
+                }
             }
         }
         // The points of a circle are its own business.

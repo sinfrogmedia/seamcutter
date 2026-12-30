@@ -5,6 +5,8 @@
 //! kept bit for bit, so a cut made after opening is the same as one made before.
 //! To get solids back use `Manifold::from_mesh_gl64(&mesh.to_gl())`. All that
 //! does is tidy up needles too thin to have a direction, if there are any.
+//! `picture.png` shows what is in the project; older ones don't have it.
+//!
 //! `Mesh::into_solid` is for models from elsewhere: it repairs, which is slow and
 //! may merge or turn surfaces.
 
@@ -27,11 +29,12 @@ const FORMAT: u64 = 1;
 const MOST_MESHES: usize = 10_000;
 const MOST_NUMBERS: usize = 160_000_000;
 const MOST_STATE: u64 = 64 << 20;
+const MOST_PICTURE: u64 = 8 << 20;
 
 const DAMAGED: &str = "This project file is damaged.";
 
 /// `state` is any JSON owned by the app; it refers to meshes by index.
-pub fn write(path: &Path, state: &Value, meshes: &[&Mesh]) -> Result<(), String> {
+pub fn write(path: &Path, state: &Value, meshes: &[&Mesh], picture: Option<&[u8]>) -> Result<(), String> {
     // Nothing is written that couldn't be read back.
     let mut left = MOST_NUMBERS;
     let mut sizes = Vec::with_capacity(meshes.len());
@@ -53,6 +56,10 @@ pub fn write(path: &Path, state: &Value, meshes: &[&Mesh]) -> Result<(), String>
         let options = SimpleFileOptions::default().compression_level(Some(3)).large_file(true);
         zip.start_file("project.json", options)?;
         zip.write_all(&info)?;
+        if let Some(picture) = picture {
+            zip.start_file("picture.png", options)?;
+            zip.write_all(picture)?;
+        }
         for (i, mesh) in meshes.iter().enumerate() {
             zip.start_file(format!("meshes/{i}"), options)?;
             for axis in 0..3 {
@@ -68,6 +75,22 @@ pub fn write(path: &Path, state: &Value, meshes: &[&Mesh]) -> Result<(), String>
 }
 
 pub fn read(path: &Path) -> Result<(Value, Vec<Mesh>), String> {
+    read_some(path, |_, _| true)
+}
+
+/// Only the state and the picture, which is quick.
+pub fn peek(path: &Path) -> Result<(Value, Option<Vec<u8>>), String> {
+    let (mut zip, mut info) = open(path)?;
+    let mut picture = Vec::new();
+    let found = zip.by_name("picture.png").is_ok_and(|entry| {
+        entry.take(MOST_PICTURE).read_to_end(&mut picture).is_ok()
+    });
+    Ok((info["state"].take(), found.then_some(picture)))
+}
+
+type Archive = zip::ZipArchive<BufReader<File>>;
+
+fn open(path: &Path) -> Result<(Archive, Value), String> {
     let file = File::open(path).map_err(|e| format!("Couldn't open the project: {e}"))?;
     let mut zip = zip::ZipArchive::new(BufReader::new(file))
         .map_err(|_| "This is not a SeamCutter project, or it is damaged.")?;
@@ -81,7 +104,7 @@ pub fn read(path: &Path) -> Result<(Value, Vec<Mesh>), String> {
         }
         data
     };
-    let mut info: Value = serde_json::from_slice(&info).map_err(|_| DAMAGED)?;
+    let info: Value = serde_json::from_slice(&info).map_err(|_| DAMAGED)?;
     match info["format"].as_u64() {
         Some(1..=FORMAT) => {}
         Some(n) if n > FORMAT => {
@@ -91,10 +114,23 @@ pub fn read(path: &Path) -> Result<(Value, Vec<Mesh>), String> {
         }
         _ => return Err(DAMAGED.into()),
     }
+    Ok((zip, info))
+}
+
+/// Leaves meshes empty that aren't wanted, going by the state and their index.
+pub fn read_some(
+    path: &Path,
+    want: impl Fn(&Value, usize) -> bool,
+) -> Result<(Value, Vec<Mesh>), String> {
+    let (mut zip, mut info) = open(path)?;
     let sizes = info["meshes"].as_array().filter(|m| m.len() <= MOST_MESHES).ok_or(DAMAGED)?;
     let mut left = MOST_NUMBERS;
     let mut meshes = Vec::with_capacity(sizes.len());
     for (i, size) in sizes.iter().enumerate() {
+        if !want(&info["state"], i) {
+            meshes.push(Mesh::default());
+            continue;
+        }
         let count = |key: &str| {
             size[key].as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n <= MOST_NUMBERS)
         };

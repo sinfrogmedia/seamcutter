@@ -5,12 +5,15 @@
 use super::{describe, keep_looks};
 use super::lasso::spread;
 use super::body::Body;
+use super::import::Import;
+use super::names::{across, dressed, unused};
 use super::piece::*;
 use super::work::Done;
 use glam::DVec3;
 use manifold_rust::manifold::Manifold;
 use manifold_rust::types::OpType;
 use seamcutter::apart;
+use seamcutter::thin::thin;
 use seamcutter::around::{self, Film, Join, Loop, Paths, Pegs, Recess, Skin, Whole};
 use seamcutter::cut::{self, JointKind};
 use seamcutter::files::{self, Group};
@@ -18,10 +21,11 @@ use seamcutter::find::{Finder, Mirror, Trial, onto};
 use seamcutter::painter::PaintJob;
 use seamcutter::key::{self, Key};
 use seamcutter::mesh::{self, Mesh};
-use seamcutter::paint::{self, Colored};
+use seamcutter::paint;
 use seamcutter::plug;
+use seamcutter::stop::{self, Job};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 /// Millimetres that lines around the model are evened out over.
 pub(super) const SMOOTH: f64 = 1.5;
@@ -44,17 +48,18 @@ pub(super) struct Around {
 pub(super) struct Search {
     pub finder: Finder,
     pub around: Arc<Around>,
-    /// What slicing along each border would do.
-    pub trials: Vec<Trial>,
+    trials: OnceLock<Vec<Trial>>,
 }
 
 impl Search {
     pub fn new(around: Arc<Around>) -> Self {
-        let (finder, trials) = std::thread::scope(|s| {
-            let finder = s.spawn(|| Finder::new(&around.skin));
-            (finder.join().unwrap(), Trial::all(&around.skin, &around.loops))
-        });
-        Self { finder, trials, around }
+        Self { finder: Finder::new(&around.skin), trials: OnceLock::new(), around }
+    }
+
+    /// What slicing along each border would do. It takes a while the first
+    /// time, and only sorting whole colors needs it.
+    pub fn trials(&self) -> &[Trial] {
+        self.trials.get_or_init(|| Trial::all(&self.around.skin, &self.around.loops))
     }
 }
 
@@ -87,16 +92,36 @@ fn for_looking(set: &[Piece]) -> (Skin, bool) {
 
 fn looking_solid(set: &[Piece]) -> (Manifold, bool) {
     const FINE: usize = 600_000;
-    let solid = join(set);
+    /// A solid of more than this is too much only to make a simpler one of.
+    const MOST: usize = 1_200_000;
+    let far = |size: f64| (size * 2e-4).clamp(0.01, 0.05);
+    let mut thinned = None;
+    // Parts that touch each other have to be joined first.
+    if let [piece] = set {
+        let mesh = piece.body.mesh();
+        if mesh.tris.len() > MOST {
+            piece.body.rest(&mesh);
+            let (lo, hi) = mesh.bounds();
+            let less = Arc::new(thin(&mesh, far((hi - lo).max_element()) * 0.3, MOST));
+            drop(mesh);
+            let solid = around::join_meshes(vec![(less, piece.filament())]);
+            // It is only a shortcut, so it may fail.
+            thinned = Some(solid).filter(|s| {
+                s.status() == manifold_rust::types::Error::NoError && s.num_tri() > 0
+            });
+        }
+    }
+    let was_thinned = thinned.is_some();
+    let solid = thinned.unwrap_or_else(|| join(set));
     if solid.num_tri() > FINE {
         let b = solid.bounding_box();
         let size = (b.max.x - b.min.x).max(b.max.y - b.min.y).max(b.max.z - b.min.z);
-        let less = solid.simplify((size * 2e-4).clamp(0.01, 0.05));
+        let less = solid.simplify(far(size));
         if less.status() == manifold_rust::types::Error::NoError && less.num_tri() > 0 {
             return (less, true);
         }
     }
-    (solid, false)
+    (solid, was_thinned)
 }
 
 impl Around {
@@ -145,7 +170,8 @@ struct Made {
 /// What the steps need to know besides the pieces.
 #[derive(Clone)]
 pub(super) struct Help {
-    pub filaments: Vec<[u8; 3]>,
+    /// What the filaments are called.
+    pub names: Vec<String>,
     /// Work done already, used if it is for the same pieces.
     pub known: Option<Arc<Around>>,
     /// Colors that were painted already, and on which pieces.
@@ -253,10 +279,31 @@ fn other_side(
     // copy of this one: torn sleeves are never quite alike.
     let fresh;
     let area;
-    let twin = if let Some(at) = line.area {
+    let twin = if line.area.is_some() {
         let piece = before.iter().find(|p| Some(p.mark) == setup.selected);
         let set = object_of(before, piece.ok_or("The piece isn't there any more.")?);
-        area = apart::area(&for_looking(&set).0, mirror.point(at), line.filament)?;
+        let picks: Vec<(DVec3, u8)> =
+            line.each().flat_map(|l| l.picks()).map(|(at, color)| (mirror.point(at), color)).collect();
+        let skin = for_looking(&set).0;
+        // What was picked on both sides has nothing left to do there.
+        let own: Vec<(DVec3, u8)> = line.each().flat_map(|l| l.picks()).collect();
+        let picks = apart::others(&skin, &own, &picks);
+        if picks.is_empty() {
+            return Err(SAME.into());
+        }
+        let glue: Vec<(DVec3, u8)> = line
+            .each()
+            .filter(|l| l.glue)
+            .flat_map(|l| l.picks())
+            .map(|(at, color)| (mirror.point(at), color))
+            .collect();
+        let whole = bounds(before.iter().filter(|p| !p.dowel)).unwrap_or_default();
+        let mut found = dressed(&apart::picked(&skin, &picks), &picks, &glue, whole)?;
+        // Poses differ, but the other of two arms is still an arm.
+        if found.name.is_empty() && found.apart.is_empty() && line.apart.is_empty() {
+            found.name = across(&line.name);
+        }
+        area = found;
         Some(&area)
     } else if lasso.way == Way::Border && lasso.border.is_some() {
         let piece = before.iter().find(|p| Some(p.mark) == setup.selected);
@@ -303,7 +350,8 @@ fn other_side(
         best.ok_or("The model has a different shape on the other side, so the seam doesn't fit there.")?;
     // A line's sides are told by the way its film faces, which always counts
     // along the same axis. Across the mirror that may be the other side.
-    if mirror.swaps(line, twin.map_or(&knots, |t| &t.points)) {
+    // What was picked is told by itself.
+    if line.area.is_none() && mirror.swaps(line, twin.map_or(&knots, |t| &t.points)) {
         new.joint.flip = !new.joint.flip;
     }
     let lasso = match twin {
@@ -346,7 +394,7 @@ fn perform_once(
         },
         Action::SplitColors => {
             let set = object_of(pieces, piece);
-            let new = by_color(&set, piece, pieces, &help.filaments, setup.paint_depth)?;
+            let new = by_color(&set, piece, pieces, &help.names, setup.paint_depth)?;
             let message = format!("Split into {} colors.", new.len());
             Made { changes: instead_of(&set, new), message, warnings: vec![], whole: true }
         }
@@ -415,11 +463,18 @@ pub(super) fn replay(
     help: &Help,
 ) -> (Vec<Piece>, Vec<Step>, Vec<String>, Option<Outcome>) {
     let (mut done, mut warnings, mut last) = (Vec::new(), Vec::new(), None);
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
+        let share = |i: usize| i as f32 / steps.len() as f32;
         keep_looks(&mut pieces, &step.before);
-        let work = || perform(&step.action, &step.setup, &pieces, step.uid, help);
+        let work = || {
+            stop::within(share(i), share(i + 1), || {
+                perform(&step.action, &step.setup, &pieces, step.uid, help)
+            })
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err("the shape was too complex.".into()));
+        // It may have failed only because it was stopped.
+        stop::check(0.0);
         match result {
             Ok(outcome) => {
                 let before = Arc::new(std::mem::take(&mut pieces));
@@ -449,6 +504,14 @@ pub(super) fn replay(
 /// Opens a model file.
 pub(super) fn load(path: &Path, title: String) -> Result<Done, String> {
     let loaded = files::load(path)?;
+    if !loaded.skins.is_empty() {
+        return Ok(Done::Asks(Box::new(Import::new(title, loaded))));
+    }
+    finish(loaded, title, false)
+}
+
+/// Makes pieces of what was read. `tidy` cleans up their colors.
+pub(super) fn finish(loaded: files::Loaded, title: String, tidy: bool) -> Result<Done, String> {
     let (mut notes, own) = (loaded.notes, loaded.own);
     // Fresh numbers, so that they never clash with those of other files.
     let mut ids = std::collections::HashMap::new();
@@ -500,6 +563,11 @@ pub(super) fn load(path: &Path, title: String) -> Result<Done, String> {
     }
     if pieces.is_empty() {
         return Err(format!("Couldn't open {title}. {}", notes.join(" ")));
+    }
+    if tidy {
+        let solids = pieces.iter().map(|p| p.body.solid()).collect();
+        let new = seamcutter::skin::tidy(solids);
+        pieces = pieces.iter().zip(new).map(|(p, solid)| p.reshaped(solid)).collect();
     }
     Ok(Done::Loaded { title, pieces, notes, filaments: loaded.filaments })
 }
@@ -606,6 +674,7 @@ fn cut_pieces(setup: &Setup, pieces: &[Piece]) -> Result<Made, String> {
 
     let wanted: Vec<&Piece> = pieces.iter().filter(target).filter(|p| keep(p).is_none()).collect();
     // Cutting is the slow part, so the pieces are cut side by side.
+    let place = &stop::here();
     let results: Vec<Option<Result<cut::CutResult, String>>> = std::thread::scope(|s| {
         let jobs: Vec<_> = wanted
             .iter()
@@ -614,6 +683,7 @@ fn cut_pieces(setup: &Setup, pieces: &[Piece]) -> Result<Made, String> {
                     setup.manual.as_deref().filter(|_| Some(piece.mark) == setup.selected);
                 let (shape, joint) = (&shape, &joint);
                 let work = move || {
+                    stop::check(0.0);
                     let solid = piece.body.solid();
                     let preview = cut::preview(&solid, shape, joint, manual);
                     match preview.problem {
@@ -625,10 +695,13 @@ fn cut_pieces(setup: &Setup, pieces: &[Piece]) -> Result<Made, String> {
                         }
                     }
                 };
+                let work = move || stop::at(place, work);
                 std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, work).unwrap()
             })
             .collect();
-        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
     });
     for (piece, result) in wanted.into_iter().zip(results) {
         let result = match result {
@@ -815,7 +888,7 @@ fn cut_colors(
     let set = object_of(pieces, piece);
     let (seen, hidden): (Vec<Piece>, Vec<Piece>) = set.iter().cloned().partition(|p| p.visible);
     let like = if piece.visible { piece } else { seen.first().ok_or("Nothing is visible.")? };
-    let mut parts = by_color(&seen, like, pieces, &help.filaments, setup.paint_depth)?;
+    let mut parts = by_color(&seen, like, pieces, &help.names, setup.paint_depth)?;
     for (i, p) in parts.iter_mut().enumerate() {
         p.mark = mark(1, piece.mark, i);
     }
@@ -841,7 +914,7 @@ fn separate_colors(
     help: &Help,
 ) -> Result<Made, String> {
     let set = object_of(pieces, piece);
-    let mut new = by_color(&set, piece, pieces, &help.filaments, setup.paint_depth)?;
+    let mut new = by_color(&set, piece, pieces, &help.names, setup.paint_depth)?;
     let name = piece.group.as_ref().map_or(&piece.name, |g| &g.name);
     for (label, colors) in groups {
         let group = Group { id: next_id(), name: format!("{name} {label}") };
@@ -866,7 +939,28 @@ pub(super) fn split_key(set: &[Piece], depth: f64) -> SplitKey {
     (set.iter().map(|p| p.id).collect(), depth.to_bits())
 }
 
-static LAST_SPLIT: Mutex<Option<(SplitKey, Solids)>> = Mutex::new(None);
+static LAST_SPLIT: Mutex<Option<(SplitKey, Arc<Solids>)>> = Mutex::new(None);
+/// What tells how far the one that is being found has got.
+static SPLITTING: Mutex<Option<Arc<Job>>> = Mutex::new(None);
+
+/// Waits for its turn, unless it is stopped meanwhile.
+fn last_split() -> MutexGuard<'static, Option<(SplitKey, Arc<Solids>)>> {
+    loop {
+        match LAST_SPLIT.try_lock() {
+            Ok(last) => return last,
+            // The one before was stopped halfway.
+            Err(TryLockError::Poisoned(e)) => {
+                LAST_SPLIT.clear_poison();
+                return e.into_inner();
+            }
+            Err(TryLockError::WouldBlock) => {
+                let other = SPLITTING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                stop::check(other.map_or(0.0, |job| job.done()));
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+    }
+}
 
 /// Lets go of the last solids unless they are of pieces that are still there.
 pub(super) fn forget_split(all: impl Fn(&[u64]) -> bool) {
@@ -880,15 +974,21 @@ pub(super) fn forget_split(all: impl Fn(&[u64]) -> bool) {
 
 /// The solids of each color. Finding them is slow, so the last ones are kept,
 /// and whoever asks for them while they are being found waits for those.
-pub(super) fn split_colors(set: &[Piece], depth: f64) -> Solids {
+pub(super) fn split_colors(set: &[Piece], depth: f64) -> Arc<Solids> {
     let key = split_key(set, depth);
-    let mut last = LAST_SPLIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = last_split();
     if let Some((_, solids)) = last.as_ref().filter(|(k, _)| *k == key) {
         return solids.clone();
     }
-    let parts: Vec<Colored> =
-        set.iter().map(|p| Colored { solid: (*p.body.solid()).clone(), own: p.filament() }).collect();
-    let solids = paint::split(&parts, depth);
+    // Those of other pieces only take up room now.
+    *last = None;
+    *SPLITTING.lock().unwrap_or_else(|e| e.into_inner()) = stop::here().map(|p| p.job());
+    let part = |p: &Piece| {
+        let mesh = p.body.mesh();
+        p.body.rest(&mesh);
+        (mesh, p.filament())
+    };
+    let solids = Arc::new(paint::split_meshes(set.iter().map(part).collect(), depth));
     *last = Some((key, solids.clone()));
     solids
 }
@@ -899,7 +999,7 @@ fn by_color(
     set: &[Piece],
     piece: &Piece,
     pieces: &[Piece],
-    filaments: &[[u8; 3]],
+    names: &[String],
     depth: f64,
 ) -> Result<Vec<Piece>, String> {
     let mut own: Vec<u8> = set.iter().map(Piece::filament).collect();
@@ -910,6 +1010,13 @@ fn by_color(
         return Ok(set.to_vec());
     }
     let solids = split_colors(set, depth);
+    // Large ones aren't kept besides the pieces that they become.
+    if solids.iter().map(|s| s.1.num_tri()).sum::<usize>() > 1_000_000
+        && let Ok(mut last) = LAST_SPLIT.lock()
+    {
+        *last = None;
+    }
+    let solids = Arc::unwrap_or_clone(solids);
     if solids.len() < 2 {
         return Err("There is only one color here to split.".into());
     }
@@ -923,7 +1030,8 @@ fn by_color(
     for (i, (filament, solid)) in solids.into_iter().enumerate() {
         // Print settings come from a part that already used this filament.
         let like = set.iter().find(|p| p.filament() == filament).unwrap_or(piece);
-        let name = filament_name(filaments, filament);
+        let name = names.get(filament.max(1) as usize - 1).cloned();
+        let name = name.unwrap_or_else(|| format!("Filament {filament}"));
         let new = Piece::new(name.clone(), name, solid, first + i);
         let mut new =
             Piece { settings: like.settings.clone(), group: Some(group.clone()), ..new };
@@ -971,10 +1079,23 @@ fn slice_around(
     };
     let line = line.ok_or("The line around the model isn't closed yet.")?;
     let known = known.filter(|k| !k.light);
+    stop::check(0.05);
     let skin = match known {
         Some(known) => Whole::Lent(&known.skin),
+        // A single piece can be cut along its colors just as it is.
+        None if set.len() == 1 && line.exact() && setup.tool != Tool::Plug => {
+            let own = piece.filament();
+            let shared = piece.body.mesh();
+            piece.body.rest(&shared);
+            let mut mesh = Mesh::clone(&shared);
+            drop(shared);
+            mesh.paint.resize(mesh.tris.len(), 0);
+            mesh.paint.iter_mut().filter(|n| **n == 0).for_each(|n| *n = own);
+            Whole::Own(Box::new(Skin::of_mesh(mesh)))
+        }
         None => Whole::Own(Box::new(joined(&set))),
     };
+    stop::check(0.3);
     let name = piece.group.as_ref().map_or(&piece.name, |g| &g.name);
     let first = next_color(pieces);
     let mut names = Namer::new(pieces);
@@ -991,47 +1112,30 @@ fn slice_around(
         return Ok(Made { changes, message, warnings, whole: false });
     }
 
-    let j = &setup.joint;
-    let pegs = Pegs {
-        count: j.count,
-        diameter: j.diameter,
-        depth: j.depth,
-        gap: j.gap,
-        wall: j.wall,
-        flip: j.flip,
-    };
-    let recess = Recess { gap: j.gap, flip: j.flip, ..setup.recess };
-    let join = match (setup.keyed, setup.recessed, j.kind) {
-        (true, ..) => None,
-        (_, true, _) => Some(Join::Recess(recess)),
-        (_, _, JointKind::Pegs) => Some(Join::Pegs(pegs)),
-        _ => None,
-    };
-    let film = Film::new(&skin, &line, SMOOTH);
-    let halves = if line.exact() {
-        apart::cut(skin, &line, join)?
-    } else {
-        around::cut_whole(skin, &film, join)?
-    };
-    let mut warnings = Vec::new();
-    match join {
-        Some(Join::Pegs(p)) if halves.pegs < p.count => warnings.push(format!(
-            "Only {} of {} pegs fit. Try thinner or shorter ones.",
-            halves.pegs, p.count
-        )),
-        Some(Join::Recess(r)) => match halves.rim {
-            None => return Err("There is no room for a recess here. Try less depth.".into()),
-            Some(rim) if rim > r.rim => {
-                warnings.push(format!("The rim was widened to {rim:.1} mm where walls are thin."));
-            }
-            _ => {}
-        },
-        _ => {}
+    let join = join_of(setup).filter(|_| !line.glue || !line.apart.is_empty());
+    if !line.apart.is_empty() {
+        if setup.keyed {
+            return Err("Keys work with one area at a time. Use pegs, a recess or glue.".into());
+        }
+        return stop::within(0.3, 1.0, || {
+            each_apart(skin, &line, join, pieces, &set, piece, name, first)
+        });
     }
+    let film = Film::new(&skin, &line, SMOOTH);
+    let halves = stop::within(0.3, 0.95, || {
+        if line.exact() { apart::cut(skin, &line, join) } else { around::cut_whole(skin, &film, join) }
+    })?;
+    let mut warnings: Vec<String> = joint_warning(join, &halves)?.into_iter().collect();
     let labels = if film.up.z > 0.7 { ["upper", "lower"] } else { ["A", "B"] };
     let mut made = Vec::new();
+    let off = if halves.second_up { 0 } else { 1 };
     for (i, solid) in [halves.above, halves.below].into_iter().enumerate() {
-        let piece = half(side_name(name, labels[i], i), solid, &set, piece, first + i);
+        let label = match line.name.as_str() {
+            "" => side_name(name, labels[i], i),
+            part if i == off => free_name(part, pieces, &[]),
+            _ => name.to_owned(),
+        };
+        let piece = half(label, solid, &set, piece, first + i);
         made.push(Cut { old: set[0].id, above: Some(i == 0), whole: false, piece });
     }
     add_keys(setup, &mut made, &mut names, &mut warnings)?;
@@ -1040,7 +1144,182 @@ fn slice_around(
     Ok(Made { changes: instead_of(&set, new), message, warnings, whole: false })
 }
 
+/// What to know about the joint that was made.
+fn joint_warning(join: Option<Join>, halves: &around::Halves) -> Result<Option<String>, String> {
+    Ok(match join {
+        Some(Join::Pegs(p)) if halves.pegs < p.count => Some(format!(
+            "Only {} of {} pegs fit. Try thinner or shorter ones.",
+            halves.pegs, p.count
+        )),
+        Some(Join::Recess(r)) => match halves.rim {
+            None => return Err("There is no room for a recess here. Try less depth.".into()),
+            Some(rim) if rim > r.rim => {
+                Some(format!("The rim was widened to {rim:.1} mm where walls are thin."))
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Takes areas that don't touch off one after the other, each as a piece.
+#[allow(clippy::too_many_arguments)]
+fn each_apart(
+    skin: Whole,
+    line: &Loop,
+    join: Option<Join>,
+    pieces: &[Piece],
+    set: &[Piece],
+    piece: &Piece,
+    name: &str,
+    first: usize,
+) -> Result<Made, String> {
+    let count = line.apart.len() + 1;
+    let mut skin = skin;
+    // Slicing the same piece again goes on counting.
+    let mut names = (1..)
+        .map(|n| format!("{name} part {n}"))
+        .filter(|n| !pieces.iter().any(|p| p.name == *n));
+    let (mut parts, mut warnings) = (Vec::new(), Vec::new());
+    for (i, line) in line.each().enumerate() {
+        let share = |part: f32| (i as f32 + part) / count as f32;
+        let label = match line.name.as_str() {
+            "" => names.next().unwrap_or_default(),
+            part => free_name(part, pieces, &parts),
+        };
+        let join = join.filter(|_| !line.glue);
+        let of = |why: String| format!("part {} of {count} didn't work: {why}", i + 1);
+        let cut = || apart::cut(Whole::Lent(&skin), &line, join);
+        let made = stop::within(share(0.0), share(0.8), cut).and_then(|halves| {
+            let warning = joint_warning(join, &halves)?;
+            Ok((halves, warning))
+        });
+        stop::check(share(0.8));
+        let (halves, warning) = match made {
+            // One without room for a joint doesn't keep the others from theirs.
+            Err(_) if join.is_some() => {
+                let halves = apart::cut(Whole::Lent(&skin), &line, None).map_err(of)?;
+                (halves, Some("There is no room for the joint, so its faces are plain, for glue.".into()))
+            }
+            made => made.map_err(of)?,
+        };
+        warnings.extend(warning.map(|w| format!("{label}: {w}")));
+        let (part, rest) = match halves.second_up {
+            true => (halves.above, halves.below),
+            false => (halves.below, halves.above),
+        };
+        parts.push(half(label, part, set, piece, first + i));
+        if i + 1 < count {
+            skin = Whole::Own(Box::new(Skin::new(rest)));
+        } else {
+            parts.insert(0, half(name.to_owned(), rest, set, piece, piece.color));
+        }
+    }
+    let message = format!("Took off {count} parts.");
+    Ok(Made { changes: instead_of(set, parts), message, warnings, whole: false })
+}
+
+/// A name for a part that no other piece has.
+fn free_name(part: &str, pieces: &[Piece], new: &[Piece]) -> String {
+    let used: Vec<&str> = pieces.iter().chain(new).map(|p| p.name.as_str()).collect();
+    unused(part, &used)
+}
+
+/// The joint for seams around the model.
+pub(super) fn join_of(setup: &Setup) -> Option<Join> {
+    let j = &setup.joint;
+    match (setup.keyed, setup.recessed, j.kind) {
+        (true, ..) => None,
+        (_, true, _) => Some(Join::Recess(Recess { gap: j.gap, flip: j.flip, ..setup.recess })),
+        (_, _, JointKind::Pegs) => Some(Join::Pegs(Pegs {
+            count: j.count,
+            diameter: j.diameter,
+            depth: j.depth,
+            gap: j.gap,
+            wall: j.wall,
+            flip: j.flip,
+        })),
+        _ => None,
+    }
+}
+
 /// A key as it would be placed at a point on the seam.
 pub(super) fn key_at(like: &Key, at: DVec3, up: DVec3) -> Key {
     Key { at, up, ..*like }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use manifold_rust::linalg::Vec3;
+
+    #[test]
+    fn parts_get_names_of_their_own_each_time() {
+        let bar = Manifold::cube(Vec3::new(60.0, 10.0, 10.0), true).refine_to_length(1.0);
+        let mut mesh = Mesh::from_solid(&bar);
+        mesh.paint = (0..mesh.tris.len())
+            .map(|t| {
+                let x = mesh.tris[t].iter().map(|&i| mesh.verts[i as usize].x).sum::<f64>() / 3.0;
+                [2, 1, 3, 1, 2][((x + 30.0) / 12.0).clamp(0.0, 4.0) as usize]
+            })
+            .collect();
+        let solid = Manifold::from_mesh_gl64(&mesh.to_gl());
+        let name = "Bar".to_owned();
+        let mut pieces =
+            vec![Piece::of(name.clone(), name, Body::new(solid, &mesh), &mesh, 0)];
+        // Both ends, and then the middle and what is beside it.
+        for picks in [vec![(-25.0, 2), (25.0, 2)], vec![(-15.0, 1), (15.0, 1)]] {
+            let set = vec![pieces[0].clone()];
+            let skin = Whole::Own(Box::new(joined(&set)));
+            let picks: Vec<(DVec3, u8)> =
+                picks.into_iter().map(|(x, c)| (DVec3::new(x, -5.0, 0.0), c)).collect();
+            let line = apart::picked(&skin, &picks).line.unwrap();
+            assert_eq!(line.apart.len(), 1);
+            let made = each_apart(skin, &line, None, &pieces, &set, &set[0], "Bar", 1).unwrap();
+            pieces.remove(0);
+            pieces.splice(0..0, made.changes.into_iter().flat_map(|c| c.1));
+        }
+        let mut names: Vec<&str> = pieces.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Bar", "Bar part 1", "Bar part 2", "Bar part 3", "Bar part 4"]);
+    }
+
+    #[test]
+    fn one_of_several_parts_can_be_for_glue_only() {
+        let bar = Manifold::cube(Vec3::new(60.0, 10.0, 10.0), true).refine_to_length(1.0);
+        let mut mesh = Mesh::from_solid(&bar);
+        mesh.paint = (0..mesh.tris.len())
+            .map(|t| {
+                let x = mesh.tris[t].iter().map(|&i| mesh.verts[i as usize].x).sum::<f64>() / 3.0;
+                if x.abs() > 18.0 { 2 } else { 1 }
+            })
+            .collect();
+        let solid = Manifold::from_mesh_gl64(&mesh.to_gl());
+        let piece = Piece::of("Bar".into(), "Bar".into(), Body::new(solid, &mesh), &mesh, 0);
+        let set = vec![piece];
+        let picks = [(DVec3::new(-25.0, -5.0, 0.0), 2), (DVec3::new(25.0, -5.0, 0.0), 2)];
+        let sizes = |glue: &[(DVec3, u8)]| {
+            let skin = joined(&set);
+            let found = apart::picked(&skin, &picks);
+            assert_eq!(found.parts.len(), 2);
+            assert_eq!(found.parts[1].picks, [1]);
+            assert!((found.parts[0].hi.x + 18.0).abs() < 1.5);
+            let whole = (set[0].lo, set[0].hi);
+            let mut line = dressed(&found, &picks, glue, whole).unwrap();
+            line.name = "Head".into();
+            let join = Some(Join::Recess(Recess { depth: 2.0, ..Setup::default().recess }));
+            let made =
+                each_apart(Whole::Own(Box::new(skin)), &line, join, &set, &set, &set[0], "Bar", 1).unwrap();
+            let pieces: Vec<Piece> = made.changes.into_iter().flat_map(|c| c.1).collect();
+            assert_eq!(pieces[1].name, "Head");
+            let mut list: Vec<(f64, f64)> =
+                pieces[1..].iter().map(|p| (p.lo.x, p.hi.x - p.lo.x)).collect();
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (list[0].1, list[1].1)
+        };
+        let (left, right) = sizes(&[]);
+        assert!((left - right).abs() < 0.5, "{left} {right}");
+        let (plain, joined) = sizes(&picks[..1]);
+        assert!(plain < left - 1.0 && (joined - right).abs() < 0.1, "{plain} {left} {joined} {right}");
+    }
 }

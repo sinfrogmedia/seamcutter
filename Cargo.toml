@@ -1,6 +1,6 @@
 [package]
 name = "seamcutter"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 description = "Cut STL and 3MF models into printable pieces along seams you control"
 # Updates are looked for among the releases of this repository.
@@ -11,6 +11,15 @@ keywords = ["3d-printing", "stl", "3mf", "mesh"]
 categories = ["graphics"]
 # A desktop app, not a library to publish on crates.io.
 publish = false
+
+[[bin]]
+name = "seamcutter"
+path = "src/main.rs"
+
+# Installs the program. See tools/package.ps1.
+[[bin]]
+name = "seamcutter-setup"
+path = "src/bin/setup.rs"
 
 [features]
 # A build to try things out beside the released one: it has a name and settings
@@ -28,11 +37,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 memchr = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [patch.crates-io]
 # Lets the project build with a plain rustup install (no MinGW or Visual
 # Studio needed). See vendor/windows-link/src/lib.rs.
 windows-link = { path = "vendor/windows-link" }
+
+# Leaves the names of functions out, which are a third of the file.
+[profile.release]
+strip = true
 
 # Keep the geometry code fast even in debug builds.
 [profile.dev]

@@ -385,7 +385,7 @@ fn filament_numbers_can_be_closed_up() {
     two.settings = vec![("extruder".into(), "6".into())];
     let colors = [[1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4], [5, 5, 5], [6, 6, 6]];
     let parts = [one, two];
-    write_3mf_as(&path, &parts, &colors, true).unwrap();
+    write_3mf_as(&path, &parts, &colors, &[], true).unwrap();
     let got = read_3mf(&std::fs::read(&path).unwrap(), "x").unwrap();
     assert_eq!((got.parts[0].mesh.paint[0], got.parts[0].mesh.paint[1]), (1, 2));
     let own = |i: usize| got.parts[i].settings.iter().find(|s| s.0 == "extruder").unwrap().1.clone();
@@ -394,4 +394,27 @@ fn filament_numbers_can_be_closed_up() {
     write_3mf(&path, &parts, &colors).unwrap();
     let got = read_3mf(&std::fs::read(&path).unwrap(), "x").unwrap();
     assert_eq!((got.parts[0].mesh.paint[0], got.parts[0].mesh.paint[1]), (3, 6));
+}
+
+#[test]
+fn filaments_can_be_numbered_in_another_order() {
+    let path = temp("order.3mf");
+    let mut one = part("One", &cube(10.0, 10.0, 10.0));
+    one.mesh.paint = vec![0; one.mesh.tris.len()];
+    one.mesh.paint[0] = 3;
+    let mut two = part("Two", &cube(5.0, 5.0, 5.0));
+    two.settings = vec![("extruder".into(), "4".into())];
+    let colors = [[1, 1, 1], [2, 2, 2], [3, 3, 3], [4, 4, 4]];
+    let parts = [one, two];
+    let own = |p: &Part| p.settings.iter().find(|s| s.0 == "extruder").unwrap().1.clone();
+    for (close, [first, spot, last]) in [(false, [4, 1, 3]), (true, [3, 1, 2])] {
+        write_3mf_as(&path, &parts, &colors, &[3, 2, 4, 1], close).unwrap();
+        let got = read_3mf(&std::fs::read(&path).unwrap(), "x").unwrap();
+        // It had no filament of its own, which stands for the first one.
+        assert_eq!((own(&got.parts[0]), own(&got.parts[1])), (first.to_string(), last.to_string()));
+        assert_eq!(got.parts[0].mesh.paint[0], spot);
+        for (number, color) in [(first, 1), (spot, 3), (last, 4)] {
+            assert_eq!(got.filaments[number as usize - 1], [color; 3]);
+        }
+    }
 }

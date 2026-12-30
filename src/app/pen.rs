@@ -21,6 +21,8 @@ pub(super) struct Pen {
 const FREEHAND_POINTS: usize = 32;
 /// Screen pixels within which the line snaps to its own start.
 const SNAP: f32 = 12.0;
+/// Turned further than this, in radians, no points are added.
+const SIDEWAYS: f64 = 1.2;
 
 impl App {
 
@@ -37,25 +39,14 @@ impl App {
     }
 
     pub(super) fn drawn_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            for (name, back) in [
-                ("Front", DVec3::NEG_Y),
-                ("Back", DVec3::Y),
-                ("Left", DVec3::NEG_X),
-                ("Right", DVec3::X),
-                ("Top", DVec3::Z),
-            ] {
-                let up = if back == DVec3::Z { DVec3::Y } else { DVec3::Z };
-                if button(ui, name, !self.pen_down()).on_hover_text("Look from here").clicked() {
-                    let axes = glam::DMat3::from_cols(up.cross(back), up, back);
-                    self.camera.face(glam::DQuat::from_mat3(&axes));
-                }
-            }
-        });
         if self.pen.is_some() {
-            note(ui, "Turn the model the way you want to cut through it. Then drag across it, or \
-                      click points. End where you began to cut out a shape.");
+            note(ui, if self.pen_down() {
+                "Right-drag turns the model at any time. It is cut straight through, the way you \
+                 looked at the first point. For a line that goes around it, use Detach → Points."
+            } else {
+                "Turn the model the way you want to cut through it. Then drag across it, or \
+                 click points. End where you began to cut out a shape."
+            });
             return;
         }
         let mut again = false;
@@ -146,6 +137,10 @@ impl App {
                     finish = true;
                 } else if response.double_clicked() && near(pen.points.last()) {
                     finish = true;
+                } else if self.camera.rotation().angle_between(view.rotation) > SIDEWAYS
+                    && !pen.points.is_empty()
+                {
+                    // Nearly edge-on, a click could land anywhere on the plane.
                 } else if pen.points.len() < line::MAX_POINTS - 10 {
                     pen.view = Some(view);
                     pen.points.push(at);

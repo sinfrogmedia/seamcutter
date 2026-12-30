@@ -7,6 +7,7 @@
 use crate::line::{self, DrawnSeam, Path};
 use crate::mesh::{Mesh, dv, mv, signed_volume, sweep};
 use crate::pick::Picker;
+use crate::stop;
 use serde::{Deserialize, Serialize};
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use manifold_rust::cross_section::CrossSection;
@@ -631,7 +632,7 @@ pub fn cut(
 
 /// Like `Manifold::batch_boolean`, without a copy of the first one.
 fn one_by_one(first: Manifold, others: &[Manifold], op: OpType) -> Manifold {
-    others.iter().fold(first, |body, other| body.boolean(other, op))
+    others.iter().fold(first, |body, other| stop::boolean(&body, other, op))
 }
 
 /// The same as `cut`, but lets go of the solid early on, as large ones take a
@@ -658,10 +659,16 @@ pub fn cut_held(
     let up = Vec3::new(0.0, 0.0, 1.0);
     let local = seam.into_local(&solid);
     drop(solid);
+    stop::check(0.2);
     let (mut above, mut below) = match &cutters {
         None => local.split_by_plane(up, 0.0),
-        Some((exact, grown)) => (local.intersection(exact), local.difference(grown)),
+        Some((exact, grown)) => {
+            let above = stop::boolean(&local, exact, OpType::Intersect);
+            stop::check(0.45);
+            (above, stop::boolean(&local, grown, OpType::Subtract))
+        }
     };
+    stop::check(0.7);
     let tiny = local.volume().abs() * 1e-9;
     if above.volume() <= tiny || below.volume() <= tiny {
         return Err("The seam doesn't pass through this piece.".into());

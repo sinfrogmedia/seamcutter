@@ -114,6 +114,11 @@ impl Picker {
         self.closest(from, way, limit, false).map(|(tri, far, inside, _)| (tri, far, inside))
     }
 
+    /// How far it is out of the solid this way, from a point inside of it.
+    pub fn depth_inside(&self, from: DVec3, way: DVec3) -> Option<f64> {
+        self.first(from, way, f64::INFINITY).filter(|f| f.2).map(|f| f.1)
+    }
+
     /// How far it is to where the way next leaves the solid.
     pub(crate) fn way_out(&self, from: DVec3, way: DVec3, limit: f64) -> Option<f64> {
         self.closest(from, way, limit, true).map(|found| found.1)
@@ -133,7 +138,7 @@ impl Picker {
     }
 
     /// Whether the box around any triangle reaches into this one.
-    pub(crate) fn near(&self, lo: DVec3, hi: DVec3) -> bool {
+    pub fn near(&self, lo: DVec3, hi: DVec3) -> bool {
         let meets = |a: DVec3, b: DVec3| a.cmple(hi).all() && b.cmpge(lo).all();
         self.each(|(a, b)| meets(*a, *b), |t, _| {
             let [a, b, c] = t.map(|i| self.verts[i as usize]);

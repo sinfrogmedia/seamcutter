@@ -7,7 +7,8 @@ use manifold_rust::types::Error;
 use seamcutter::cut::{JointKind, cut, preview};
 use seamcutter::files::{Group, Part, lay_out, lay_out_turned, load};
 use seamcutter::mesh::{Mesh, signed_volume};
-use seamcutter::project::{EXTENSION, read, write};
+use seamcutter::project::{EXTENSION, peek, read, read_some, write};
+use seamcutter::shot;
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
@@ -66,13 +67,13 @@ fn everything_comes_back_exactly() {
     let state = json!({ "pieces": [{ "name": "Kopf \"ü\" 頭", "mesh": 1, "color": null }], "gap": 0.15 });
     let path = temp("all");
     let list: Vec<&Mesh> = meshes.iter().collect();
-    write(&path, &state, &list).unwrap();
+    write(&path, &state, &list, None).unwrap();
     let (back_state, back) = read(&path).unwrap();
     assert_eq!(back_state, state);
     assert_eq!(back.len(), meshes.len());
     back.iter().zip(&meshes).for_each(|(a, b)| same(a, b));
     // Saving again over it, and with nothing in it.
-    write(&path, &json!(null), &[]).unwrap();
+    write(&path, &json!(null), &[], None).unwrap();
     assert_eq!(read(&path).unwrap().1.len(), 0);
     assert!(!path.with_extension("seamcut.part").exists());
 }
@@ -129,7 +130,7 @@ fn solids_come_back_unchanged() {
 fn damaged_files_give_errors() {
     let path = temp("damaged");
     let ball = Mesh::from_solid(&Manifold::sphere(10.0, 32));
-    write(&path, &json!({ "a": 1 }), &[&ball]).unwrap();
+    write(&path, &json!({ "a": 1 }), &[&ball], None).unwrap();
     let good = std::fs::read(&path).unwrap();
     assert!(read(&temp("missing")).is_err());
     for cut in [0, 1, 30, good.len() / 2, good.len() - 1] {
@@ -217,15 +218,15 @@ fn a_newer_version_is_named_as_the_reason() {
 fn what_could_not_be_read_is_not_written() {
     let path = temp("bad");
     let corner = |x: f64| Mesh { verts: vec![DVec3::splat(x)], tris: vec![[0, 0, 0]], paint: vec![] };
-    write(&path, &json!(1), &[&corner(1.0)]).unwrap();
-    assert!(write(&path, &json!(2), &[&corner(f64::NAN)]).is_err());
+    write(&path, &json!(1), &[&corner(1.0)], None).unwrap();
+    assert!(write(&path, &json!(2), &[&corner(f64::NAN)], None).is_err());
     let missing = Mesh { tris: vec![[0, 1, 0]], ..corner(1.0) };
-    assert!(write(&path, &json!(2), &[&missing]).is_err());
+    assert!(write(&path, &json!(2), &[&missing], None).is_err());
     let half_painted = Mesh { paint: vec![1, 2], ..corner(1.0) };
-    assert!(write(&path, &json!(2), &[&half_painted]).is_err());
+    assert!(write(&path, &json!(2), &[&half_painted], None).is_err());
     let mut deep = json!(0);
     (0..200).for_each(|_| deep = json!([deep]));
-    assert!(write(&path, &deep, &[]).is_err());
+    assert!(write(&path, &deep, &[], None).is_err());
     // What was there is still there.
     assert_eq!(read(&path).unwrap().0, json!(1));
 }
@@ -240,7 +241,7 @@ fn a_million_triangles_in_seconds() {
     assert!(mesh.tris.len() > 990_000);
     let path = temp("large");
     let start = std::time::Instant::now();
-    write(&path, &json!({}), &[&mesh]).unwrap();
+    write(&path, &json!({}), &[&mesh], None).unwrap();
     let wrote = start.elapsed();
     let back = read(&path).unwrap().1;
     println!("wrote in {wrote:?}, read in {:?}", start.elapsed() - wrote);
@@ -294,4 +295,46 @@ fn turned_objects_lie_flat_and_groups_stay_together() {
     // And the two objects keep their distance.
     near(p[1].mesh.bounds().0.x - p[0].mesh.bounds().1.x, 4.0, 1e-9);
     assert!(p.iter().all(|p| p.mesh.signed_volume() > 0.0));
+}
+
+#[test]
+fn a_look_inside() {
+    let path = temp("peek");
+    let ball = Mesh::from_solid(&Manifold::sphere(5.0, 32));
+    let state = json!({ "a": [1, 2] });
+    write(&path, &state, &[&ball, &ball], None).unwrap();
+    assert_eq!(peek(&path).unwrap(), (state.clone(), None));
+    write(&path, &state, &[&ball, &ball], Some(b"a picture")).unwrap();
+    assert_eq!(peek(&path).unwrap(), (state.clone(), Some(b"a picture".to_vec())));
+    // The picture changes nothing about the rest.
+    let (all, meshes) = read(&path).unwrap();
+    assert_eq!(all, state);
+    same(&meshes[0], &ball);
+    let (_, meshes) = read_some(&path, |s, i| *s == state && i == 1).unwrap();
+    assert!(meshes[0].tris.is_empty());
+    same(&meshes[1], &ball);
+    std::fs::write(&path, b"nothing of the kind").unwrap();
+    assert!(peek(&path).is_err());
+}
+
+#[test]
+fn portrait_shows_what_is_in_front() {
+    let cube = |at: f64| {
+        let cube = Manifold::cube(Vec3::new(10.0, 2.0, 10.0), true);
+        Mesh::from_solid(&cube.translate(Vec3::new(0.0, at, 0.0)))
+    };
+    let (front, back) = (cube(-10.0), cube(10.0));
+    let red = |_: usize| [200, 0, 0];
+    let blue = |_: usize| [0, 0, 200];
+    let list: [(&Mesh, &dyn Fn(usize) -> [u8; 3]); 2] = [(&back, &blue), (&front, &red)];
+    let [wide, high] = shot::SIZE;
+    let front = shot::draw(&list, shot::SIZE, DQuat::IDENTITY);
+    assert_eq!(front[high / 2 * wide + wide / 2].unwrap().0, [200, 0, 0]);
+    assert!(front[0].is_none());
+    let picture = shot::portrait(&list);
+    assert_eq!(picture.len(), wide * high * 4);
+    let count = |k: usize| picture.chunks(4).filter(|p| p[k] > 100 && p[3] == 255).count();
+    // From the side some of the one behind shows as well.
+    assert!(count(0) > count(2) && count(2) > 100, "{} {}", count(0), count(2));
+    assert_eq!(picture[3], 0);
 }

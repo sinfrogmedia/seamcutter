@@ -28,7 +28,18 @@ pub const LIT: u8 = 0x80;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     /// The area around a point, up to its edges. `spread` goes from 0 to 1.
-    Fill { at: DVec3, spread: f64, color: u8 },
+    Fill {
+        at: DVec3,
+        spread: f64,
+        color: u8,
+        /// Not in projects from before version 1.0, whose fills went by
+        /// coarser edges and have to stay what they were.
+        #[serde(default)]
+        fine: bool,
+        /// Only what has the color of that point and hangs together.
+        #[serde(default)]
+        within: bool,
+    },
     /// One touch of the brush, which may stop at edges.
     Dab { at: DVec3, radius: f64, edges: bool, color: u8 },
     /// Takes specks away and evens out borders.
@@ -96,6 +107,16 @@ struct Area {
     to: u32,
 }
 
+/// The surface divided along its edges, into areas within larger areas.
+#[derive(Default)]
+struct Areas {
+    /// The smallest area each triangle is in.
+    leaf: Vec<u32>,
+    list: Vec<Area>,
+    /// Triangles, in such an order that those of any area are in a row.
+    members: Vec<u32>,
+}
+
 /// The triangles and corners of a solid, and the filament it is made of.
 type Place = (Range<usize>, Range<usize>, u8);
 
@@ -109,16 +130,16 @@ pub struct Canvas {
     area: Vec<f32>,
     /// How sharply the surface bends at each triangle.
     bend: Vec<f32>,
-    picker: Picker,
+    picker: Arc<Picker>,
     size: f64,
-    /// The smallest area each triangle is in.
-    leaf: Vec<u32>,
-    areas: Vec<Area>,
-    /// Triangles, in such an order that those of any area are in a row.
-    members: Vec<u32>,
+    areas: Areas,
+    /// The coarser ones for fills from old projects, once there is one.
+    coarse: Option<Areas>,
     /// The color of each triangle, and whether it is lit up.
     shown: Arc<Vec<u8>>,
     lit: Vec<u32>,
+    /// The area that this is in, and whether only one color of it.
+    lit_for: (u32, bool),
     /// What the eraser brings back.
     under: Vec<Under>,
     /// Where the eraser was during a stroke, and the number of that.
@@ -210,7 +231,8 @@ impl Canvas {
             ((b - a).cross(c - a) / 2.0).as_vec3()
         });
         let area = each(count, |t| push[t].length());
-        let bend = bends(&next, &middle, &push, &area, (size * 0.004).clamp(0.2, 1.0) as f32);
+        let scale = (size * 0.004).clamp(0.2, 1.0) as f32;
+        let [fine, bend] = bends(&next, &middle, &push, &area, [(scale * 0.6, 3), (scale, 4)]);
         let shown = Arc::new(std::mem::take(&mut mesh.paint));
         // What was there from the start stays there.
         let under = each(count, |t| [shown[t]; 3]);
@@ -220,13 +242,13 @@ impl Canvas {
             middle,
             area,
             bend,
-            picker,
+            picker: Arc::new(picker),
             size,
-            leaf: vec![],
-            areas: vec![],
-            members: vec![],
+            areas: Areas::default(),
+            coarse: None,
             shown,
             lit: vec![],
+            lit_for: (NONE, false),
             under,
             erased: (0, HashSet::new()),
             guard: 0,
@@ -236,7 +258,7 @@ impl Canvas {
             far: vec![f32::INFINITY; count],
             mesh: Arc::new(mesh),
         };
-        canvas.find_areas();
+        canvas.areas = canvas.find_areas(&fine, 0.01);
         canvas
     }
 
@@ -249,15 +271,14 @@ impl Canvas {
     // ------------------------------------------------------------ areas
 
     /// Divides the surface along its edges, and works out in which order the
-    /// areas belong together.
-    fn find_areas(&mut self) {
-        /// Areas with a weaker edge than this between them are one from the start.
-        const SOFT: f32 = 0.02;
+    /// areas belong together. Those with a weaker edge than `soft` between
+    /// them are one from the start.
+    fn find_areas(&self, bend: &[f32], soft: f32) -> Areas {
         let count = self.next.len();
         let speck = (self.size * 0.002).powi(2) as f32;
         // Like water that rises from the lowest places: where two pools meet
         // is an edge.
-        let level = |t: usize| (self.bend[t].min(1.9) * 32000.0) as u32;
+        let level = |t: usize| (bend[t].min(1.9) * 32000.0) as u32;
         let mut order: Vec<u64> = each(count, |t| (level(t) as u64) << 32 | t as u64);
         order.sort_unstable();
         let mut pool = vec![NONE; count];
@@ -269,15 +290,15 @@ impl Canvas {
                 let n = self.next[t][k];
                 if n != NONE && pool[n as usize] != NONE {
                     *slot = root(&mut up, pool[n as usize]);
-                    if self.bend[n as usize] < own.0 {
-                        own = (self.bend[n as usize], *slot);
+                    if bend[n as usize] < own.0 {
+                        own = (bend[n as usize], *slot);
                     }
                 }
             }
             if own.1 == NONE {
                 own.1 = up.len() as u32;
                 up.push(own.1);
-                low.push(self.bend[t]);
+                low.push(bend[t]);
                 wet.push(0.0_f32);
             }
             pool[t] = own.1;
@@ -288,8 +309,8 @@ impl Canvas {
                     continue;
                 }
                 let (a, b) = (own as usize, root(&mut up, other) as usize);
-                let shallow = self.bend[t] - low[a].max(low[b]);
-                if shallow < SOFT || wet[a].min(wet[b]) < speck {
+                let shallow = bend[t] - low[a].max(low[b]);
+                if shallow < soft || wet[a].min(wet[b]) < speck {
                     let (a, b) = if wet[a] < wet[b] { (b, a) } else { (a, b) };
                     up[b] = a as u32;
                     low[a] = low[a].min(low[b]);
@@ -299,33 +320,33 @@ impl Canvas {
         }
         let mut number = vec![NONE; up.len()];
         let mut sizes: Vec<f64> = Vec::new();
-        self.leaf = pool;
+        let mut leaf = pool;
         for t in 0..count {
-            let r = root(&mut up, self.leaf[t]) as usize;
+            let r = root(&mut up, leaf[t]) as usize;
             if number[r] == NONE {
                 number[r] = sizes.len() as u32;
                 sizes.push(0.0);
             }
-            self.leaf[t] = number[r];
+            leaf[t] = number[r];
             sizes[number[r] as usize] += self.area[t] as f64;
         }
-        self.join_areas(sizes);
+        self.join_areas(bend, leaf, sizes)
     }
 
     /// Joins the two areas with the weakest edge between them, again and again.
-    fn join_areas(&mut self, mut sizes: Vec<f64>) {
+    fn join_areas(&self, bend: &[f32], leaf: Vec<u32>, mut sizes: Vec<f64>) -> Areas {
         let first = sizes.len();
         // Length of each border, and how sharp it is along that length.
         let mut borders: Vec<HashMap<u32, (f64, f64)>> = vec![HashMap::new(); first];
         for t in 0..self.next.len() {
             for k in 0..3 {
                 let n = self.next[t][k];
-                if n == NONE || self.leaf[n as usize] == self.leaf[t] {
+                if n == NONE || leaf[n as usize] == leaf[t] {
                     continue;
                 }
                 let long = self.long(t, k) as f64;
-                let sharp = self.bend[t].max(self.bend[n as usize]).min(1.0) as f64;
-                let b = borders[self.leaf[t] as usize].entry(self.leaf[n as usize]).or_default();
+                let sharp = bend[t].max(bend[n as usize]).min(1.0) as f64;
+                let b = borders[leaf[t] as usize].entry(leaf[n as usize]).or_default();
                 (b.0, b.1) = (b.0 + long, b.1 + sharp * long);
             }
         }
@@ -419,16 +440,16 @@ impl Canvas {
             }
         }
         let mut starts = vec![0_u32; first + 1];
-        self.leaf.iter().for_each(|&l| starts[place[l as usize] as usize + 1] += 1);
+        leaf.iter().for_each(|&l| starts[place[l as usize] as usize + 1] += 1);
         (0..first).for_each(|i| starts[i + 1] += starts[i]);
         let mut slot = starts.clone();
-        self.members = vec![0; self.leaf.len()];
-        for (t, &l) in self.leaf.iter().enumerate() {
+        let mut members = vec![0; leaf.len()];
+        for (t, &l) in leaf.iter().enumerate() {
             let s = &mut slot[place[l as usize] as usize];
-            self.members[*s as usize] = t as u32;
+            members[*s as usize] = t as u32;
             *s += 1;
         }
-        self.areas = (0..parent.len())
+        let list = (0..parent.len())
             .map(|i| Area {
                 parent: parent[i],
                 height: height[i] as f32,
@@ -436,16 +457,19 @@ impl Canvas {
                 to: starts[spans[i].1 as usize],
             })
             .collect();
+        Areas { leaf, list, members }
     }
+}
 
+impl Areas {
     /// The largest area around a triangle without an edge stronger than
     /// `spread` allows.
-    fn area_at(&self, tri: usize, spread: f64) -> u32 {
+    fn at(&self, tri: usize, spread: f64) -> u32 {
         let limit = 0.004 * 250.0_f64.powf(spread.clamp(0.0, MOST_SPREAD)) as f32;
         let mut i = self.leaf[tri];
-        while self.areas[i as usize].parent != NONE {
-            let up = self.areas[i as usize].parent;
-            if self.areas[up as usize].height > limit {
+        while self.list[i as usize].parent != NONE {
+            let up = self.list[i as usize].parent;
+            if self.list[up as usize].height > limit {
                 break;
             }
             i = up;
@@ -455,21 +479,21 @@ impl Canvas {
 
     /// The spread at which a fill here is clearly larger than at this one, or
     /// clearly smaller, if there is one.
-    pub fn next_spread(&self, tri: usize, spread: f64, larger: bool) -> Option<f64> {
+    fn next_spread(&self, tri: usize, spread: f64, larger: bool) -> Option<f64> {
         /// Smaller changes would hardly be noticed.
         const CLEAR: f64 = 1.25;
         let size = |i: u32| self.members(i).len() as f64;
-        let now = size(self.area_at(tri, spread));
+        let now = size(self.at(tri, spread));
         let end = 0.004 * 250.0_f64.powf(MOST_SPREAD);
         let mut i = self.leaf[tri];
         let mut best = None;
         loop {
-            let up = self.areas[i as usize].parent;
+            let up = self.list[i as usize].parent;
             // Halfway between where this area starts and the next one does.
-            let from = (self.areas[i as usize].height as f64).clamp(0.004, end);
-            let to = if up == NONE { end } else { self.areas[up as usize].height as f64 };
+            let from = (self.list[i as usize].height as f64).clamp(0.004, end);
+            let to = if up == NONE { end } else { self.list[up as usize].height as f64 };
             let there = ((from * to.clamp(0.004, end)).sqrt() / 0.004).ln() / 250.0_f64.ln();
-            if self.area_at(tri, there) == i {
+            if self.at(tri, there) == i {
                 if larger && size(i) > now * CLEAR {
                     return Some(there);
                 }
@@ -485,8 +509,45 @@ impl Canvas {
     }
 
     fn members(&self, area: u32) -> &[u32] {
-        let a = self.areas[area as usize];
+        let a = self.list[area as usize];
         &self.members[a.from as usize..a.to as usize]
+    }
+
+    fn has(&self, area: u32, tri: usize) -> bool {
+        let (a, l) = (self.list[area as usize], self.list[self.leaf[tri] as usize]);
+        (a.from..a.to).contains(&l.from)
+    }
+}
+
+impl Canvas {
+    /// The spread at which a fill here is clearly larger than at this one, or
+    /// clearly smaller, if there is one.
+    pub fn next_spread(&self, tri: usize, spread: f64, larger: bool) -> Option<f64> {
+        self.areas.next_spread(tri, spread, larger)
+    }
+
+    /// What a fill in this area gets: all of it, or with `within` only what
+    /// has the color of a triangle and hangs together with that.
+    fn poured(&self, areas: &Areas, area: u32, tri: usize, within: bool) -> Vec<u32> {
+        let all = areas.members(area);
+        let color = self.color(tri);
+        if !within || all.iter().all(|&t| self.color(t as usize) == color) {
+            return all.to_vec();
+        }
+        let mut seen = vec![false; self.shown.len()];
+        seen[tri] = true;
+        let (mut list, mut at) = (vec![tri as u32], 0);
+        while at < list.len() {
+            for n in self.next[list[at] as usize].into_iter().filter(|&n| n != NONE) {
+                let i = n as usize;
+                if !seen[i] && self.color(i) == color && areas.has(area, i) {
+                    seen[i] = true;
+                    list.push(n);
+                }
+            }
+            at += 1;
+        }
+        list
     }
 
     // ------------------------------------------------------------ painting
@@ -495,6 +556,11 @@ impl Canvas {
     pub fn hit(&self, from: DVec3, to: DVec3) -> Option<(usize, DVec3)> {
         let to = from + (to - from).normalize_or_zero() * (self.picker.farthest(from) + 1.0);
         self.picker.hit(from, to).map(|h| (h.tri, h.point))
+    }
+
+    /// The whole surface, to find what a line meets.
+    pub fn picker(&self) -> Arc<Picker> {
+        self.picker.clone()
     }
 
     /// A circle around a point, laid onto the surface as seen from `from`.
@@ -575,9 +641,13 @@ impl Canvas {
     pub fn run(&mut self, op: &Op) -> Change {
         self.light(None);
         match *op {
-            Op::Fill { at, spread, color } => {
+            Op::Fill { at, spread, color, fine, within } => {
                 let Some(tri) = self.nearest(at) else { return vec![] };
-                let list = self.members(self.area_at(tri, spread)).to_vec();
+                if !fine && self.coarse.is_none() {
+                    self.coarse = Some(self.find_areas(&self.bend, 0.02));
+                }
+                let areas = self.coarse.as_ref().filter(|_| !fine).unwrap_or(&self.areas);
+                let list = self.poured(areas, areas.at(tri, spread), tri, within);
                 self.set(list, |_| color)
             }
             Op::Dab { at, radius, edges, color } => {
@@ -768,15 +838,23 @@ impl Canvas {
         list
     }
 
-    /// Lights up what a fill at this triangle would paint. Returns whether
-    /// that is something else than before.
-    pub fn light(&mut self, at: Option<(usize, f64)>) -> bool {
-        let new = at.map(|(tri, spread)| self.members(self.area_at(tri, spread)));
-        let ends = |l: &[u32]| (l.len(), l.first().copied());
-        if new.map_or((0, None), ends) == ends(&self.lit) {
+    /// Lights up what a fill at this triangle would paint, as far as its
+    /// spread goes and maybe only within its color. Returns whether that is
+    /// something else than before.
+    pub fn light(&mut self, at: Option<(usize, f64, bool)>) -> bool {
+        let area = at.map_or(NONE, |(tri, spread, _)| self.areas.at(tri, spread));
+        let within = at.is_some_and(|a| a.2);
+        // Within one color, another place in the area may be another patch.
+        let same = match at {
+            Some((tri, ..)) if within => self.lit.contains(&(tri as u32)),
+            Some(_) => true,
+            None => self.lit.is_empty(),
+        };
+        if same && self.lit_for == (area, within) {
             return false;
         }
-        let new = new.map_or(vec![], <[u32]>::to_vec);
+        self.lit_for = (area, within);
+        let new = at.map_or(vec![], |(tri, ..)| self.poured(&self.areas, area, tri, within));
         let shown = Arc::make_mut(&mut self.shown);
         self.lit.iter().for_each(|&t| shown[t as usize] &= !LIT);
         for &t in &new {
@@ -979,12 +1057,13 @@ impl Canvas {
     pub fn split(&self, spread: f64) -> Vec<Vec<u32>> {
         let mut tops: Vec<u32> = Vec::new();
         let mut t = 0;
-        while t < self.members.len() {
-            let top = self.area_at(self.members[t] as usize, spread);
+        let areas = &self.areas;
+        while t < areas.members.len() {
+            let top = areas.at(areas.members[t] as usize, spread);
             tops.push(top);
-            t = self.areas[top as usize].to as usize;
+            t = areas.list[top as usize].to as usize;
         }
-        let mut out: Vec<Vec<u32>> = tops.iter().map(|&a| self.members(a).to_vec()).collect();
+        let mut out: Vec<Vec<u32>> = tops.iter().map(|&a| areas.members(a).to_vec()).collect();
         let size = |l: &Vec<u32>| l.iter().map(|&t| self.area[t as usize]).sum::<f32>();
         out.sort_by_cached_key(|l| Reverse(size(l).to_bits()));
         out
@@ -1042,37 +1121,49 @@ impl PaintJob {
 }
 
 /// How sharply the surface bends at each triangle, looking at what is within
-/// about `scale` of it. A right-angled fold comes to about 1. Folds count for
+/// about some scales of it, the smallest first. Each comes with how often the
+/// result is evened out. A right-angled fold comes to about 1. Folds count for
 /// more than ridges, as things lie on each other in a fold.
-fn bends(next: &[[u32; 3]], middle: &[Vec3], push: &[Vec3], area: &[f32], scale: f32) -> Vec<f32> {
+fn bends<const N: usize>(
+    next: &[[u32; 3]],
+    middle: &[Vec3],
+    push: &[Vec3],
+    area: &[f32],
+    scales: [(f32, usize); N],
+) -> [Vec<f32>; N] {
     let count = next.len();
     let around = |t: usize| next[t].into_iter().filter(|&n| n != NONE).map(|n| n as usize);
     let mean = area.iter().map(|&a| a as f64).sum::<f64>() / count.max(1) as f64;
     // Each round spreads by about the size of a triangle.
-    let rounds = ((scale * scale) as f64 / mean.max(1e-9) * 0.75) as usize;
+    let rounds = |scale: f32| ((scale * scale) as f64 / mean.max(1e-9) * 0.75) as usize;
     let mut out = push.to_vec();
-    for _ in 0..rounds.clamp(2, 90) {
-        out = each(count, |t| {
-            let sum: Vec3 = around(t).map(|n| out[n]).sum::<Vec3>() + out[t];
-            sum / (1 + around(t).count()) as f32
-        });
-    }
-    let facing = each(count, |t| out[t].normalize_or_zero());
-    let mut bend = each(count, |t| {
-        let (mut fold, mut ridge) = (0.0_f32, 0.0_f32);
-        for n in around(t) {
-            let way = middle[n] - middle[t];
-            let turn = (facing[t] - facing[n]).dot(way) / way.length_squared().max(1e-6) * scale;
-            fold = fold.max(turn);
-            ridge = ridge.max(-turn);
+    let mut done = 0;
+    scales.map(|(scale, even)| {
+        let rounds = rounds(scale).clamp(2, 90);
+        for _ in done..rounds {
+            out = each(count, |t| {
+                let sum: Vec3 = around(t).map(|n| out[n]).sum::<Vec3>() + out[t];
+                sum / (1 + around(t).count()) as f32
+            });
         }
-        (fold + 0.4 * ridge).min(2.0)
-    });
-    for _ in 0..4 {
-        bend = each(count, |t| {
-            let sum = around(t).map(|n| bend[n]).sum::<f32>() + bend[t];
-            sum / (1 + around(t).count()) as f32
+        done = rounds;
+        let facing = each(count, |t| out[t].normalize_or_zero());
+        let mut bend = each(count, |t| {
+            let (mut fold, mut ridge) = (0.0_f32, 0.0_f32);
+            for n in around(t) {
+                let way = middle[n] - middle[t];
+                let turn = (facing[t] - facing[n]).dot(way) / way.length_squared().max(1e-6) * scale;
+                fold = fold.max(turn);
+                ridge = ridge.max(-turn);
+            }
+            (fold + 0.4 * ridge).min(2.0)
         });
-    }
-    bend
+        for _ in 0..even {
+            bend = each(count, |t| {
+                let sum = around(t).map(|n| bend[n]).sum::<f32>() + bend[t];
+                sum / (1 + around(t).count()) as f32
+            });
+        }
+        bend
+    })
 }

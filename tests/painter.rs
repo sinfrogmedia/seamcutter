@@ -48,7 +48,7 @@ fn borders_until(mesh: &Mesh, colors: &[u8], end: f64) -> f64 {
 fn a_fill_stops_at_edges_and_can_be_undone() {
     let mut c = canvas();
     let before = c.shown().1.to_vec();
-    let mut change = c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 24.0), spread: 0.5, color: 3 });
+    let mut change = c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 24.0), spread: 0.5, color: 3, fine: true, within: false });
     assert_eq!(at(&c, 2.0, 3.0, 50.0), 3);
     assert_eq!(at(&c, 20.0, 0.0, 50.0), 1, "the block below stays as it was");
     // The top of the knob is 256 of 9824 square millimeters.
@@ -64,7 +64,7 @@ fn a_fill_stops_at_edges_and_can_be_undone() {
 #[test]
 fn everything_is_one_area_at_the_largest_spread() {
     let mut c = Canvas::new(&[(Arc::new(Manifold::sphere(20.0, 64)), 1)]);
-    c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 20.0), spread: 1.0, color: 2 });
+    c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 20.0), spread: 1.0, color: 2, fine: true, within: false });
     assert!(c.share(2) > 0.999);
 }
 
@@ -116,10 +116,10 @@ fn both_sides_can_be_painted() {
 fn painted_solids_keep_their_shape_and_colors() {
     let other = Arc::new(Manifold::cube(Vec3::new(10.0, 10.0, 10.0), true).translate(Vec3::new(80.0, 0.0, 0.0)));
     let mut c = Canvas::new(&[(block(), 1), (other, 2)]);
-    c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 24.0), spread: 0.5, color: 3 });
+    c.run(&Op::Fill { at: DVec3::new(0.0, 0.0, 24.0), spread: 0.5, color: 3, fine: true, within: false });
     // Pointing at something must not end up as paint.
     let tri = c.hit(DVec3::new(20.0, 0.0, 50.0), DVec3::new(20.0, 0.0, 0.0)).unwrap().0;
-    c.light(Some((tri, 0.5)));
+    c.light(Some((tri, 0.5, false)));
     let solids = c.job().solids();
     assert_eq!(solids.len(), 2);
     assert!((solids[0].volume() - (48000.0 + 16.0 * 16.0 * 14.0)).abs() < 0.1);
@@ -351,7 +351,7 @@ fn a_fill_grows_and_shrinks_in_clear_steps() {
     let (tri, _) = c.hit(DVec3::new(2.0, 3.0, 50.0), DVec3::new(2.0, 3.0, 0.0)).unwrap();
     let share = |spread: f64| {
         let mut c = canvas();
-        c.run(&Op::Fill { at: DVec3::new(2.0, 3.0, 24.0), spread, color: 3 });
+        c.run(&Op::Fill { at: DVec3::new(2.0, 3.0, 24.0), spread, color: 3, fine: true, within: false });
         c.share(3)
     };
     let (mut spread, mut sizes) = (0.5, vec![share(0.5)]);
@@ -403,7 +403,7 @@ fn anything_painted_can_be_undone_redone_and_done_again() {
             let (radius, edges) = (0.5 + dice.roll() * 7.0, dice.roll() < 0.5);
             let color = dice.color();
             let mut op = match (dice.roll() * 9.0) as u32 {
-                0 => Op::Fill { at, spread: dice.roll() * 1.4, color },
+                0 => Op::Fill { at, spread: dice.roll() * 1.4, color, fine: true, within: false },
                 1 | 2 => Op::Dab { at, radius, edges, color },
                 3 | 4 => Op::Erase { at, radius, edges, stroke: n / 3 },
                 5 => Op::Smooth { at, radius },
@@ -442,4 +442,43 @@ fn anything_painted_can_be_undone_redone_and_done_again() {
         ops.iter().for_each(|op| drop(c.run(op)));
         assert_eq!(*c.shown().1, last, "seed {seed} done again");
     }
+}
+
+#[test]
+fn a_fill_can_stay_within_one_color() {
+    let fill = |fine, within| {
+        Op::Fill { at: DVec3::new(18.0, 0.0, 10.0), spread: 0.8, color: 3, fine, within }
+    };
+    for fine in [true, false] {
+        let mut c = canvas();
+        // A ring of another color, which the fill starts inside of.
+        for i in 0..80 {
+            let (s, r) = (i as f64 / 80.0 * std::f64::consts::TAU).sin_cos();
+            c.run(&Op::Dab { at: DVec3::new(18.0 + r * 5.0, s * 5.0, 10.0), radius: 1.2, edges: false, color: 2 });
+        }
+        let ring = c.share(2);
+        let mut change = c.run(&fill(fine, true));
+        assert_eq!((at(&c, 18.0, 0.0, 50.0), at(&c, 23.0, 0.0, 50.0)), (3, 2));
+        assert_ne!(at(&c, 18.0, 9.0, 50.0), 3);
+        assert_eq!(c.share(2), ring);
+        // What lights up is what gets filled, also where it is another patch.
+        c.swap(&mut change);
+        let on = |c: &Canvas| c.shown().1.iter().filter(|m| **m & seamcutter::painter::LIT != 0).count();
+        let tri = |c: &Canvas, y: f64| c.hit(DVec3::new(18.0, y, 50.0), DVec3::new(18.0, y, 0.0)).unwrap().0;
+        assert!(c.light(Some((tri(&c, 0.0), 0.8, true))));
+        assert!(!c.light(Some((tri(&c, 0.3), 0.8, true))));
+        let inner = on(&c);
+        assert!(!fine || inner == change.len(), "{inner} {}", change.len());
+        assert!(c.light(Some((tri(&c, 9.0), 0.8, true))));
+        assert_ne!(on(&c), inner);
+        c.run(&fill(fine, false));
+        assert_eq!((at(&c, 23.0, 0.0, 50.0), at(&c, 18.0, 9.0, 50.0)), (3, 3));
+    }
+}
+
+#[test]
+fn fills_from_old_projects_can_still_be_read() {
+    let old = r#"{"Fill":{"at":[1.0,2.0,3.0],"spread":0.5,"color":4}}"#;
+    let op: Op = serde_json::from_str(old).unwrap();
+    assert!(matches!(op, Op::Fill { fine: false, within: false, color: 4, .. }));
 }

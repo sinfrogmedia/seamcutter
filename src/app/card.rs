@@ -49,7 +49,6 @@ impl App {
                 self.pen = None;
                 self.face_seam();
             }
-            Panel::Colors => self.pen = None,
             Panel::Export => {
                 self.pen = None;
                 self.plate.forget();
@@ -106,11 +105,10 @@ impl App {
                     match self.panel {
                         Panel::Slice(tool) => self.slice_panel(ui, tool),
                         Panel::Key => self.key_panel(ui),
-                        Panel::Colors => self.colors_panel(ui),
                         Panel::Export => self.export_panel(ui, frame),
                     }
                 });
-            if !matches!(self.panel, Panel::Export | Panel::Colors) {
+            if self.panel != Panel::Export {
                 ui.add_space(4.0);
                 ui.allocate_ui(vec2(width, 0.0), |ui| self.slice_button(ui));
             }
@@ -137,7 +135,7 @@ impl App {
                 self.drawn_panel(ui);
             }
             Tool::Around => {
-                title(ui, "Slice around the model");
+                title(ui, "Detach a part");
                 self.lasso_panel(ui);
                 if self.lasso_ready() {
                     thin_line(ui);
@@ -193,7 +191,7 @@ impl App {
             // Any kind of joint takes the place of the keys.
             kind.1 = JointKind::Plain;
         }
-        if choices(ui, &mut kind, &list) {
+        if joints(ui, &mut kind, &list) {
             (self.setup.keyed, self.setup.joint.kind) = kind;
             self.setup.manual = None;
         }
@@ -381,9 +379,12 @@ impl App {
             ((false, JointKind::Pegs), "Pegs", "Pegs on one side, holes in the other"),
             (recess, "Recess", "A step on one side that sits in a pocket of the other"),
         ];
-        if choices(ui, &mut kind, &list) {
+        if joints(ui, &mut kind, &list) {
             self.setup.keyed = false;
             (self.setup.recessed, self.setup.joint.kind) = kind;
+        }
+        if let Some(text) = self.joint_trouble() {
+            ui.colored_label(BAD, text);
         }
         if self.setup.keyed {
             self.keys_note(ui);
@@ -392,9 +393,14 @@ impl App {
         } else {
             let mm = |name, hint, range| Row { name, hint, unit: " mm", range };
             let exact = self.lasso_line().is_some_and(Loop::exact);
+            let picked = self.lasso_line().is_some_and(|l| l.area.is_some());
             let r = &mut self.setup.recess;
             row(ui, mm("Depth", "How far one part sinks into the other", 0.5..=30.0), &mut r.depth);
-            if exact {
+            if picked {
+                let hint = "How much it narrows on its way in, so that it finds its place";
+                row(ui, Row { name: "Taper", hint, unit: "°", range: 0.0..=30.0 }, &mut r.taper);
+                note(ui, "What you clicked gets a body with a flat end that prints well. It goes into a pocket in the rest.");
+            } else if exact {
                 note(ui, "One piece gets a solid body with straight sides and a flat back, and slides into the other.");
             } else {
                 row(ui, mm("Rim", "Flat edge left around it", 1.0..=20.0), &mut r.rim);
@@ -427,6 +433,10 @@ impl App {
         if self.selected().is_none_or(|p| p.dowel) {
             return;
         }
+        if self.every_spot() {
+            self.spots_button(ui);
+            return;
+        }
         let tool = self.setup.tool;
         let crosses = self.setup.everything
             || self.current_preview().is_none_or(|p| !p.outline.is_empty());
@@ -437,13 +447,20 @@ impl App {
             _ => self.pen.is_none() && (sorted || self.setup.shape().is_some()) && crosses,
         } && self.targets().next().is_some()
             && !(self.setup.mirrored && self.setup.mirror.is_none());
+        let many;
         let text = match (self.editing.is_some(), tool, sorted) {
             (true, ..) => "Do it again like this",
             (_, _, true) => "Separate the two groups",
             (_, Tool::Plug, _) => "Make the piece",
             (_, Tool::Draw, _) => "Slice into 2",
             _ if self.setup.mirrored => "Slice both sides",
-            _ => "Slice into 2",
+            _ => match self.lasso_line().map_or(0, |l| l.apart.len()) {
+                n @ 1.. if self.setup.tool == Tool::Around => {
+                    many = format!("Slice into {}", n + 2);
+                    &many
+                }
+                _ => "Slice into 2",
+            },
         };
         if !crosses && self.setup.shape().is_some() && self.pen.is_none() {
             note(ui, "The seam doesn't reach this piece. Move it, or pick another one.");

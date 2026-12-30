@@ -3,20 +3,42 @@
 use super::paint::After;
 use super::piece::{Piece, Project, Setup};
 use eframe::egui;
+use seamcutter::stop::Job;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// What a job came to.
 pub(super) enum Done {
     Loaded { title: String, pieces: Vec<Piece>, notes: Vec<String>, filaments: Vec<[u8; 3]> },
+    /// Something has to be chosen before it opens.
+    Asks(Box<super::import::Import>),
     /// A saved project.
     Resumed { project: Project, setup: Setup, path: std::path::PathBuf },
+    /// Work that was never saved, from the backup in `file`.
+    Recovered {
+        project: Project,
+        setup: Setup,
+        home: Option<std::path::PathBuf>,
+        file: std::path::PathBuf,
+        warnings: Vec<String>,
+    },
     Changed { project: Project, message: String, warnings: Vec<String>, whole: bool, select: Option<u64> },
     /// Written to a file. `version` is the state that is safe now.
     Saved { message: String, version: Option<u64>, path: Option<std::path::PathBuf> },
     /// Shapes are unpacked, so this can go on.
     Awake(Wake),
     Failed(String),
+    /// By the user.
+    Stopped,
+}
+
+/// The job that everything waits for.
+pub(super) struct Busy {
+    pub label: String,
+    pub job: Arc<Job>,
+    pub since: std::time::Instant,
+    /// Files aren't left half written.
+    pub can_stop: bool,
 }
 
 impl Done {
@@ -24,7 +46,9 @@ impl Done {
     pub fn pieces(&self) -> &[Piece] {
         match self {
             Done::Loaded { pieces, .. } => pieces,
-            Done::Resumed { project, .. } | Done::Changed { project, .. } => &project.pieces,
+            Done::Resumed { project, .. }
+            | Done::Recovered { project, .. }
+            | Done::Changed { project, .. } => &project.pieces,
             _ => &[],
         }
     }

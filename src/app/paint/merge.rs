@@ -78,7 +78,7 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 30.0), Sense::hover());
             let shade = to_color32(color(n));
             dot(ui.painter(), rect.center(), 11.0, shade);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, strong(12.0), ink_on(shade));
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, self.project.number(n), strong(12.0), ink_on(shade));
             let name = self.project.filament_name(n);
             ui.label(name.split(" (").next().unwrap_or(&name)).on_hover_text(&name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -109,7 +109,8 @@ impl App {
                 spot(ui, &format!("into {to}"), &r);
                 let shade = to_color32(color(to));
                 ui.painter().rect_filled(rect.shrink(4.0), 7.0, shade);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, to, strong(13.0), ink_on(shade));
+                let number = self.project.number(to);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, number, strong(13.0), ink_on(shade));
                 // The most similar one comes first and has a ring.
                 if i == 0 || r.hovered() {
                     let edge = Stroke::new(2.0, if r.hovered() { ACCENT } else { MUTED });
@@ -140,7 +141,7 @@ impl App {
         self.setup.close_gaps = true;
         let short = |n: u8| {
             let name = self.project.filament_name(n);
-            format!("{} ({n})", name.split(" (").next().unwrap_or(&name))
+            format!("{} ({})", name.split(" (").next().unwrap_or(&name), self.project.number(n))
         };
         let text = format!("{} is now {}. Ctrl+Z takes it back.", short(from), short(to).to_lowercase());
         self.say(ctx, text, GOOD);

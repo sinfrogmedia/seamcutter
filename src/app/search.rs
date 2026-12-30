@@ -2,11 +2,12 @@
 //! brushed over, or between colors. And slicing the other side the same way.
 
 use super::look::*;
-use super::steps::{Search, middles};
+use super::steps::{Search, join_of, middles};
 use super::*;
 use crate::view::{DrawMesh, DrawPiece, Projector, Scene};
 use eframe::egui::{Pos2, Sense, Stroke};
 use glam::Vec3;
+use seamcutter::apart::{self, Picked, Shown};
 use seamcutter::find::{Dab, Finder, Found, Mirror, Spot};
 
 /// The pieces, the brush strokes and whether they stand for a whole part.
@@ -14,6 +15,17 @@ pub(super) type BrushKey = (Vec<u64>, Vec<Dab>, bool);
 pub(super) type SortKey = (Vec<u64>, Vec<(u8, bool)>);
 /// The pieces and the place that was clicked.
 pub(super) type SpotKey = (Vec<u64>, DVec3);
+
+/// The pieces and the colored areas that were clicked.
+pub(super) type PickKey = (Vec<u64>, Vec<(DVec3, u8)>);
+
+/// The areas that were clicked, and how they are shown.
+pub(super) struct PickView {
+    pub what: Picked,
+    id: u64,
+    mesh: Arc<DrawMesh>,
+    runs: Vec<Shown>,
+}
 
 /// Where the brush has been, on the triangles of the finder.
 pub(super) struct Painted {
@@ -31,9 +43,18 @@ pub(super) struct Searches {
     pub clicked: Option<DVec3>,
     pub brushed: Latest<BrushKey, Result<Found, String>>,
     pub sorted: Latest<SortKey, Result<Found, String>>,
+    pub picked: Latest<PickKey, PickView>,
     pub middles: Latest<Vec<u64>, [(Mirror, f64); 2]>,
     painted: Option<Painted>,
     pub erase: bool,
+    /// The part whose row in the list is pointed at, counted from 1.
+    pointed: Option<u8>,
+    /// Opens the settings for whole colors once, or puts them away.
+    pub fold: Option<bool>,
+    /// Taking off every spot of a color, rather than along a seam.
+    pub each_spot: bool,
+    /// Whether the last object had edges between colors.
+    pub edges: bool,
 }
 
 impl Searches {
@@ -44,9 +65,14 @@ impl Searches {
             clicked: None,
             brushed: Latest::new(),
             sorted: Latest::new(),
+            picked: Latest::new(),
             middles: Latest::new(),
             painted: None,
             erase: false,
+            pointed: None,
+            fold: Some(false),
+            each_spot: false,
+            edges: false,
         }
     }
 
@@ -55,6 +81,7 @@ impl Searches {
         self.spots.receive();
         self.brushed.receive();
         self.sorted.receive();
+        self.picked.receive();
         self.middles.receive();
     }
 
@@ -65,6 +92,7 @@ impl Searches {
         self.spots.keep(|k| all(&k.0));
         self.brushed.keep(|k| all(&k.0));
         self.sorted.keep(|k| all(&k.0));
+        self.picked.keep(|k| all(&k.0));
         if self.painted.as_ref().is_some_and(|p| !all(&p.ids)) {
             self.painted = None;
         }
@@ -76,6 +104,7 @@ impl Searches {
             || self.spots.busy()
             || self.brushed.busy()
             || self.sorted.busy()
+            || self.picked.busy()
             || self.middles.busy()
             || self.clicked.is_some()
     }
@@ -121,12 +150,39 @@ impl App {
         } else if way == Way::Sort {
             let sides = self.setup.sorted.clone();
             let both = [true, false].iter().all(|s| sides.iter().any(|c| c.1 == *s));
+            let picks = self.setup.lasso().map_or(vec![], |l| l.picks.clone());
+            if !both && !picks.is_empty() {
+                let whole = bounds(self.project.pieces.iter().filter(|p| !p.dowel)).unwrap_or_default();
+                let key = (ids, picks);
+                let (k, raise) = (key.clone(), self.camera.distance as f64 * 0.0006);
+                self.search.picked.ask(ctx, &key, move || {
+                    let skin = &known.around.skin;
+                    let what = apart::picked(skin, &k.1);
+                    let (mut verts, mut counts, mut runs) = (vec![], vec![], vec![]);
+                    for (kind, corners) in what.shown(skin, raise) {
+                        counts.push((kind.0, corners.len() / 3));
+                        runs.push(kind);
+                        verts.extend(corners);
+                    }
+                    let tris =
+                        (0..verts.len() as u32 / 3).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
+                    let mesh = Arc::new(DrawMesh { verts, tris, runs: counts });
+                    PickView { what, id: next_id(), mesh, runs }
+                });
+                let view = self.search.picked.get(&key).cloned();
+                if let Some(lasso) = self.setup.lasso_mut() {
+                    lasso.glue.retain(|p| lasso.picks.contains(p));
+                    lasso.border =
+                        view.and_then(|v| dressed(&v.what, &lasso.picks, &lasso.glue, whole).ok());
+                }
+                return;
+            }
             let mut line = None;
             if both {
                 let key = (ids, sides);
                 let k = key.clone();
                 self.search.sorted.ask(ctx, &key, move || {
-                    known.finder.between_colors(&known.around.skin, &known.trials, &k.1)
+                    known.finder.between_colors(&known.around.skin, known.trials(), &k.1)
                 });
                 line = self.search.sorted.get(&key).and_then(|r| (**r).as_ref().ok());
             }
@@ -227,9 +283,16 @@ impl App {
     /// The settings of the part, the brush or the colors.
     pub(super) fn search_panel(&mut self, ui: &mut egui::Ui) {
         let ids: Vec<u64> = self.object().iter().map(|p| p.id).collect();
+        if self.spots_ticked() {
+            self.sort_panel(ui, ids);
+            return;
+        }
         let Some(known) = self.search.known.get(&ids).cloned() else {
             if self.search.known.failed(&ids) {
                 note(ui, "This model is too complex for that. Try a stroke or points.");
+                if self.setup.lasso().is_some_and(|l| l.way == Way::Sort) {
+                    self.only_spots(ui);
+                }
             } else {
                 waiting(ui, "Getting to know the shape…");
             }
@@ -308,7 +371,125 @@ impl App {
     }
 
     fn sort_panel(&mut self, ui: &mut egui::Ui, ids: Vec<u64>) {
-        let used = colors_in(&self.object());
+        self.picks_list(ui, &ids);
+        // What is set there mustn't be out of sight.
+        let used = !self.setup.sorted.is_empty() || (self.search.each_spot && !self.picked.is_empty());
+        let fold = self.search.fold.take();
+        fold_open(ui, "Whole colors instead", if used { Some(true) } else { fold }, |ui| {
+            let list = [
+                (false, "Along a seam", "Say which piece each color goes to, and it finds the seam"),
+                (true, "Every spot", "Takes off every spot of a color, however many there are"),
+            ];
+            if choices(ui, &mut self.search.each_spot, &list) {
+                self.picked.clear();
+                self.setup.sorted.clear();
+                self.drop_picks();
+            }
+            if self.search.each_spot { self.spots_panel(ui) } else { self.color_rows(ui) }
+        });
+        self.sorted_notes(ui, ids);
+    }
+
+    /// Whole colors take the place of areas that were clicked.
+    pub(super) fn drop_picks(&mut self) {
+        if let Some(lasso) = self.setup.lasso_mut() {
+            lasso.border = None;
+            lasso.picks.clear();
+        }
+    }
+
+    /// The parts that were clicked, with what is wrong with each.
+    fn picks_list(&mut self, ui: &mut egui::Ui, ids: &[u64]) {
+        let before = self.search.pointed.take();
+        let picks = self.setup.lasso().map_or(vec![], |l| l.picks.clone());
+        if picks.is_empty() {
+            return;
+        }
+        let key = (ids.to_vec(), picks);
+        let Some(view) = self.search.picked.get(&key).cloned() else {
+            if self.search.picked.failed(&key) {
+                problem(ui, "This area couldn't be worked out. Try the brush.");
+            } else {
+                waiting(ui, "Looking at the areas…");
+            }
+            return;
+        };
+        let what = &view.what;
+        if let (Err(why), true) = (&what.line, what.parts.is_empty()) {
+            problem(ui, why);
+        }
+        let joint = join_of(&self.setup).is_some();
+        let lines: Vec<(bool, String)> =
+            self.lasso_line().map_or(vec![], |l| l.each().map(|l| (l.glue, l.name)).collect());
+        let (mut gone, mut glue) = (None, None);
+        for (i, part) in what.parts.iter().enumerate() {
+            let (glued, name) = part.line.and_then(|n| lines.get(n).cloned()).unwrap_or_default();
+            let glued = glued && joint;
+            let mut colors: Vec<u8> = part.picks.iter().map(|&p| key.1[p].1).collect();
+            let mut seen = [false; 256];
+            colors.retain(|c| !std::mem::replace(&mut seen[*c as usize], true));
+            let words: Vec<String> = colors
+                .iter()
+                .map(|&n| self.project.filament_name(n).split(" (").next().unwrap_or_default().to_owned())
+                .collect();
+            let size = format!("{:.0} mm", (part.hi - part.lo).max_element());
+            let (title, text) = match name.as_str() {
+                "" => (words.join(", "), size.clone()),
+                name => (name.to_owned(), format!("{}, {size}", words.join(", "))),
+            };
+            // In a few words, and all of them when it is pointed at.
+            let trouble = part.line.filter(|_| !glued).and_then(|n| {
+                Some((self.trouble_short(n)?, self.trouble_at(n)?))
+            });
+            let dots: Vec<Color32> =
+                colors.iter().take(4).map(|&n| to_color32(self.project.filament_color(n))).collect();
+            let (text, hint, offer) = match (&trouble, glued) {
+                (Some((short, long)), _) => (short.clone(), long.as_str(), Some("Use glue")),
+                (_, true) => ("Plain, for glue".to_owned(), "", Some("Undo")),
+                _ => (text, "", None),
+            };
+            // Without a name it is told apart by its size.
+            let title = if name.is_empty() && offer.is_some() { format!("{title}, {size}") } else { title };
+            let bad = trouble.is_some() || part.trouble.is_some();
+            let area = ui.scope(|ui| {
+                match part_row(ui, i, &dots, [&title, &text, hint], bad, offer) {
+                    Some(RowClick::Drop) => gone = Some(i),
+                    Some(RowClick::Offer) => glue = Some((i, !glued)),
+                    None => {}
+                }
+                if let Some(why) = &part.trouble {
+                    problem(ui, why);
+                }
+            });
+            if ui.rect_contains_pointer(area.response.rect) {
+                self.search.pointed = Some(i as u8 + 1);
+            }
+        }
+        if self.search.pointed != before {
+            ui.ctx().request_repaint();
+        }
+        if what.along.contains(&true) {
+            note(ui, "What is lit up less only holds on to what you clicked, so it comes off, too.");
+        }
+        let Some(lasso) = self.setup.lasso_mut() else { return };
+        if let Some((i, on)) = glue {
+            let own: Vec<_> = what.parts[i].picks.iter().map(|&p| key.1[p]).collect();
+            lasso.glue.retain(|p| !own.contains(p));
+            if on {
+                lasso.glue.extend(own);
+            }
+        }
+        if let Some(i) = gone {
+            let own = &what.parts[i].picks;
+            lasso.picks = (0..).zip(&key.1).filter(|(n, _)| !own.contains(n)).map(|(_, p)| *p).collect();
+            lasso.border = None;
+            self.search.pointed = None;
+        }
+    }
+
+    fn color_rows(&mut self, ui: &mut egui::Ui) {
+        note(ui, "Say which piece each color goes to.");
+        let used = self.project.sorted(colors_in(&self.object()));
         for &n in &used {
             let name = self.project.filament_name(n);
             let short = name.split(" (").next().unwrap_or_default().to_owned();
@@ -330,13 +511,15 @@ impl App {
                     if color_side(ui, n, &mut side, &list) {
                         self.setup.sorted.retain(|s| s.0 != n);
                         self.setup.sorted.extend(side.map(|s| (n, s)));
-                        if let Some(lasso) = self.setup.lasso_mut() {
-                            lasso.border = None;
-                        }
+                        self.drop_picks();
                     }
                 });
             });
         }
+    }
+
+    /// How well the colors can be sorted.
+    fn sorted_notes(&mut self, ui: &mut egui::Ui, ids: Vec<u64>) {
         let sides = self.setup.sorted.clone();
         if ![true, false].iter().all(|s| sides.iter().any(|c| c.1 == *s)) {
             return;
@@ -426,7 +609,38 @@ impl App {
     }
 
     pub(super) fn search_scene(&self, scene: &mut Scene, offset: DVec3) {
-        let Some(lasso) = self.setup.lasso().filter(|l| l.way == Way::Brush) else { return };
+        let Some(lasso) = self.setup.lasso() else { return };
+        if lasso.way == Way::Sort && !lasso.picks.is_empty() {
+            let ids: Vec<u64> = self.object().iter().map(|p| p.id).collect();
+            // The last ones stay until the next are known.
+            let view = self.search.picked.last().filter(|(k, _)| k.0 == ids);
+            if let Some((_, view)) = view.filter(|(_, v)| !v.mesh.tris.is_empty()) {
+                let color = |&(n, own, part): &Shown| {
+                    let color = Vec3::from_array(self.project.filament_color(n));
+                    let lit = match (self.search.pointed, own) {
+                        (Some(p), _) if p == part => 0.95,
+                        (Some(_), _) => 0.12,
+                        (_, true) => 0.6,
+                        _ => 0.25,
+                    };
+                    color.lerp(Vec3::new(1.0, 0.5, 0.05), lit)
+                };
+                scene.pieces.push(DrawPiece {
+                    id: view.id,
+                    mesh: view.mesh.clone(),
+                    offset: offset.as_vec3(),
+                    turn: glam::Quat::IDENTITY,
+                    colors: view.runs.iter().map(color).collect(),
+                    selected: false,
+                    seam: false,
+                    ghost: false,
+                    paint: None,
+                });
+            }
+        }
+        if lasso.way != Way::Brush {
+            return;
+        }
         let Some(painted) = self.search.painted.as_ref().filter(|_| !lasso.dabs.is_empty()) else {
             return;
         };
@@ -489,8 +703,9 @@ impl App {
         }
     }
 
+    /// For steps that did both sides, from when that was still there.
     pub(super) fn mirror_panel(&mut self, ui: &mut egui::Ui) {
-        if self.setup.tool == Tool::Flat && self.setup.level() && self.setup.flat.tilt == [0.0; 2] {
+        if !self.setup.mirrored {
             return;
         }
         let hint = "Makes the same cut and joint on the other arm, leg or side";
@@ -544,6 +759,69 @@ fn waiting(ui: &mut egui::Ui, text: &str) {
 
 fn problem(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).size(13.5).color(BAD)).wrap());
+}
+
+enum RowClick {
+    Drop,
+    Offer,
+}
+
+/// A part that comes off: its name, what there is to know about it, and more
+/// of that when it is pointed at. `offer` is what can be done about it.
+fn part_row(
+    ui: &mut egui::Ui,
+    i: usize,
+    dots: &[Color32],
+    [title, text, hint]: [&str; 3],
+    bad: bool,
+    offer: Option<&str>,
+) -> Option<RowClick> {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let edge = Stroke::new(1.0, if bad { BAD } else if r.contains_pointer() { ACCENT } else { EDGE });
+    ui.painter().rect(rect, 9.0, RAISED, edge, egui::StrokeKind::Inside);
+    for (n, color) in dots.iter().enumerate() {
+        dot(ui.painter(), rect.left_center() + vec2(16.0 + n as f32 * 13.0, 0.0), 6.0, *color);
+    }
+    spot(ui, &format!("part {}", i + 1), &r);
+    let mut click = None;
+    let flat = |ui: &mut egui::Ui, at: egui::Rect, name: &str, what: &str| {
+        let r = ui.interact(at, r.id.with(what), Sense::click());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        spot(ui, &format!("{what} part {}", i + 1), &r);
+        if r.hovered() || r.has_focus() {
+            ui.painter().rect_filled(at, 8.0, EDGE);
+        }
+        r
+    };
+    let at = egui::Rect::from_center_size(rect.right_center() - vec2(19.0, 0.0), egui::Vec2::splat(30.0));
+    let x = flat(ui, at, &format!("Leave {title} on"), "drop");
+    icon(ui.painter(), Icon::Close, at.shrink(8.0), MUTED);
+    if x.on_hover_text("Leave this part on").clicked() {
+        click = Some(RowClick::Drop);
+    }
+    let mut right = at.left();
+    if let Some(name) = offer {
+        let words = ui.painter().layout_no_wrap(name.to_owned(), strong(12.5), ACCENT);
+        let size = vec2(words.size().x + 12.0, 30.0);
+        let at = egui::Rect::from_min_size(egui::pos2(right - size.x, rect.center().y - 15.0), size);
+        let r = flat(ui, at, &format!("{name} for {title}"), "glue");
+        ui.painter().galley(at.center() - words.size() / 2.0, words, ACCENT);
+        let hint = "Plain faces for this part only, or the same joint as the others again";
+        if r.on_hover_text(hint).clicked() {
+            click = Some(RowClick::Offer);
+        }
+        right = at.left();
+    }
+    let left = 20.0 + dots.len() as f32 * 13.0;
+    let clip = egui::Rect::from_min_max(rect.min + vec2(left, 0.0), egui::pos2(right - 2.0, rect.bottom()));
+    let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    painter.text(clip.min + vec2(0.0, 6.0), Align2::LEFT_TOP, title, strong(14.5), TEXT);
+    let ink = if bad { BAD } else { MUTED };
+    painter.text(clip.min + vec2(0.0, 25.0), Align2::LEFT_TOP, text, plain(12.5), ink);
+    if !hint.is_empty() {
+        r.on_hover_text(hint);
+    }
+    click
 }
 
 /// Which piece a color goes to.

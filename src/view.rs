@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub target: Vec3,
     pub distance: f32,
@@ -25,6 +26,11 @@ impl Default for Camera {
 
 const FIELD_OF_VIEW: f32 = 0.6;
 
+/// Millimetres that the target is away at least.
+const NEAREST: f32 = 0.5;
+/// Zooming stops this far in front of the model.
+pub const CLOSEST: f32 = 2.0;
+
 impl Camera {
     /// Unit vector from the target towards the eye.
     pub fn back(&self) -> Vec3 {
@@ -33,11 +39,11 @@ impl Camera {
         Vec3::new(sy * cp, -cy * cp, sp)
     }
 
-    fn right(&self) -> Vec3 {
+    pub fn right(&self) -> Vec3 {
         Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0)
     }
 
-    fn up(&self) -> Vec3 {
+    pub fn up(&self) -> Vec3 {
         self.back().cross(self.right())
     }
 
@@ -63,17 +69,63 @@ impl Camera {
         self.target + self.back() * self.distance
     }
 
-    pub fn orbit(&mut self, dx: f32, dy: f32) {
-        self.yaw -= dx * 0.008;
-        self.pitch = (self.pitch + dy * 0.008).clamp(-FRAC_PI_2, FRAC_PI_2);
+    /// How far in front of the eye a point is.
+    pub fn depth(&self, p: DVec3) -> f64 {
+        (self.eye().as_dvec3() - p).dot(self.back().as_dvec3())
     }
 
-    pub fn pan(&mut self, dx: f32, dy: f32, view_height: f32) {
-        self.target += (self.up() * dy - self.right() * dx) * self.pixel(view_height);
+    /// Puts the target as far away as a point, without changing the picture.
+    /// Everything that goes by the distance is right for that point then.
+    pub fn look_as_far_as(&mut self, p: DVec3) {
+        let deep = self.depth(p) as f32;
+        // Without perspective the distance is the size of the picture.
+        if self.flat || deep < NEAREST {
+            return;
+        }
+        self.target = self.eye() - self.back() * deep;
+        self.distance = deep;
     }
 
-    pub fn zoom(&mut self, amount: f32) {
-        self.distance = (self.distance * (-amount * 0.0025).exp()).clamp(0.5, 50_000.0);
+    /// Turns around a point, which stays where it is on the screen.
+    pub fn orbit(&mut self, dx: f32, dy: f32, around: DVec3) {
+        let pitch = (self.pitch + dy * 0.008).clamp(-FRAC_PI_2, FRAC_PI_2);
+        self.turn_to(self.yaw - dx * 0.008, pitch, around);
+    }
+
+    /// Turns to look from another side. `around` stays where it is on the screen.
+    pub fn turn_to(&mut self, yaw: f32, pitch: f32, around: DVec3) {
+        let before = self.rotation();
+        (self.yaw, self.pitch) = (yaw, pitch);
+        let off = self.target.as_dvec3() - around;
+        let turned = self.rotation() * (before.inverse() * off);
+        self.target = (around + turned).as_vec3();
+    }
+
+    /// Moves so that a point stays under the pointer.
+    pub fn pan(&mut self, dx: f32, dy: f32, view_height: f32, held: DVec3) {
+        let deep = if self.flat { self.distance } else { (self.depth(held) as f32).max(NEAREST) };
+        let pixel = self.pixel(view_height) * deep / self.distance;
+        self.target += (self.up() * dy - self.right() * dx) * pixel;
+    }
+
+    /// Goes nearer to a point, or away from it. It stays where it is on the
+    /// screen.
+    pub fn zoom(&mut self, amount: f32, to: DVec3) {
+        let least = CLOSEST.min(self.distance);
+        let distance = (self.distance * (-amount * 0.0025).exp()).clamp(least, 50_000.0);
+        let to = to.as_vec3();
+        self.target = to + (self.target - to) * (distance / self.distance);
+        self.distance = distance;
+    }
+
+    /// Moves the eye straight away from a point, or closer to it. The point stays
+    /// where it is on the screen.
+    pub fn back_off(&mut self, by: f64, from: DVec3) {
+        let away = self.eye().as_dvec3().distance(from).max(1e-3);
+        let times = ((away + by) / away) as f32;
+        let from = from.as_vec3();
+        self.target = from + (self.target - from) * times;
+        self.distance *= times;
     }
 
     pub fn frame(&mut self, lo: DVec3, hi: DVec3) {
@@ -85,7 +137,8 @@ impl Camera {
     /// centred in that.
     pub fn projector(&self, rect: Rect, clear: Rect) -> Projector {
         let aspect = rect.width() / rect.height().max(1.0);
-        let near = self.distance * 0.01;
+        // What is nearer than this is cut open, so it has to be next to nothing.
+        let near = self.distance * 0.001;
         let far = self.distance * 20.0 + 5000.0;
         let lens = if self.flat {
             let h = self.distance * (FIELD_OF_VIEW / 2.0).tan();
@@ -545,5 +598,49 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_held_stays_under_the_pointer() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1500.0, 900.0));
+        let clear = Rect::from_min_max(pos2(100.0, 0.0), pos2(1100.0, 900.0));
+        for flat in [false, true] {
+            // Far behind the target, and far in front of it.
+            for held in [DVec3::new(9.0, 60.0, -4.0), DVec3::new(3.0, -45.0, 8.0)] {
+                let mut camera = Camera { distance: 80.0, yaw: 0.3, pitch: 0.2, flat, ..Default::default() };
+                let at = |c: &Camera| c.projector(rect, clear).to_screen(held).unwrap();
+                let far = |a: Pos2, b: Pos2| a.distance(b);
+                let start = at(&camera);
+                camera.look_as_far_as(held);
+                assert!(far(at(&camera), start) < 0.1);
+                camera.pan(120.0, -70.0, rect.height(), held);
+                let moved = start + egui::vec2(120.0, -70.0);
+                assert!(far(at(&camera), moved) < 0.2, "{:?} {moved:?}", at(&camera));
+                camera.orbit(200.0, 90.0, held);
+                assert!(far(at(&camera), moved) < 0.2);
+                let deep = camera.depth(held);
+                camera.zoom(300.0, held);
+                assert!(far(at(&camera), moved) < 0.5);
+                assert!(flat || camera.depth(held) < deep * 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_in_stops_in_front_of_what_is_held() {
+        let held = DVec3::new(9.0, 60.0, -4.0);
+        let mut camera = Camera { distance: 80.0, yaw: 0.3, pitch: 0.2, ..Default::default() };
+        camera.look_as_far_as(held);
+        (0..200).for_each(|_| camera.zoom(120.0, held));
+        assert!((camera.depth(held) - CLOSEST as f64).abs() < 0.01);
+        let eye = camera.eye().as_dvec3();
+        camera.back_off(5.0, held);
+        let new = camera.eye().as_dvec3();
+        assert!((new.distance(eye) - 5.0).abs() < 0.01 && new.distance(held) > eye.distance(held));
     }
 }
