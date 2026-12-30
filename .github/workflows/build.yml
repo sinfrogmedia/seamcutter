@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
 
   # A tag such as v0.2.0 becomes a release, which the program updates itself from.
   release:
