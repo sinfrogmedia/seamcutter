@@ -2,6 +2,8 @@
 //! that led there.
 
 use super::body::Body;
+use super::lasso::SNAP;
+use eframe::egui::Pos2;
 use glam::{DQuat, DVec2, DVec3};
 use manifold_rust::manifold::Manifold;
 use seamcutter::around::{Loop, Recess};
@@ -290,6 +292,21 @@ impl Lasso {
 
     pub fn done(&self) -> bool {
         self.border.is_some() || (self.closed && self.knots.len() > 2)
+    }
+
+    /// Whether `at` is on the first point. `place` says where a point is on the
+    /// screen, if it can be seen.
+    pub fn at_start(&self, at: Pos2, place: impl Fn(DVec3) -> Option<Pos2>) -> bool {
+        self.knots.first().and_then(|p| place(*p)).is_some_and(|p| p.distance(at) < SNAP)
+    }
+
+    /// Closes the line. A last point right on the first one is left out.
+    pub fn close(&mut self, place: impl Fn(DVec3) -> Option<Pos2>) {
+        let last = self.knots.last().and_then(|p| place(*p));
+        if self.knots.len() > 3 && last.is_some_and(|at| self.at_start(at, place)) {
+            self.knots.pop();
+        }
+        self.closed = true;
     }
 }
 
@@ -695,5 +712,30 @@ mod tests {
         project.filaments.push([0, 0, 255]);
         assert_eq!(project.ordered(), [3, 1, 2, 4]);
         assert_eq!(ordered(&[9, 2, 2, 0], 3), [2, 1, 3]);
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_closes_at_its_first_point() {
+        let place = |p: DVec3| (p.z >= 0.0).then(|| Pos2::new(p.x as f32, p.y as f32));
+        let knots = |list: &[[f64; 3]]| list.iter().map(|p| DVec3::from_array(*p)).collect();
+        let round = [[0.0, 0.0, 1.0], [90.0, 0.0, 1.0], [90.0, 90.0, 1.0]];
+        let mut lasso = Lasso { knots: knots(&round), ..Default::default() };
+        assert!(lasso.at_start(Pos2::new(0.0, 0.0), place) && lasso.at_start(Pos2::new(6.0, 0.0), place));
+        assert!(!lasso.at_start(Pos2::new(30.0, 0.0), place));
+        lasso.close(place);
+        assert!(lasso.done() && lasso.knots.len() == 3);
+        // One that was put right beside the first point goes.
+        let near = [round[0], round[1], round[2], [6.0, 0.0, 1.0]];
+        let mut lasso = Lasso { knots: knots(&near), ..Default::default() };
+        lasso.close(place);
+        assert!(lasso.done() && lasso.knots.len() == 3);
+        // The first point is behind the model.
+        let lasso = Lasso { knots: knots(&[[0.0, 0.0, -1.0], round[1], round[2]]), ..Default::default() };
+        assert!(!lasso.at_start(Pos2::new(0.0, 0.0), place));
     }
 }

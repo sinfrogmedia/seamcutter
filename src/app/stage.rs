@@ -20,6 +20,104 @@ enum Handle {
     Tilt(usize),
 }
 
+/// Where the handles of a flat seam are, measured from its middle and turned
+/// with it: where the arrow starts, then its head and the two knobs.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Places {
+    base: DVec3,
+    spots: [Option<DVec3>; 3],
+}
+
+/// How long the arrow is on the screen at least, if it has to be moved.
+const SHORTEST: f32 = 70.0;
+/// And at most, so that its head stays near the seam.
+const LONGEST: f32 = 260.0;
+
+/// The part of the view where a handle can be grabbed.
+fn free_part(clear: Rect) -> Rect {
+    let mut free = clear.shrink(30.0);
+    let whole = clear.width() + 2.0 * MARGIN + RAIL_WIDTH + CARD_WIDTH;
+    if whole < NARROW {
+        // There is a second row at the top.
+        free.min.y += 50.0;
+    }
+    free
+}
+
+/// The end of an arrow, or as far along it as can be grabbed.
+fn in_reach(projector: &Projector, from: DVec3, tip: DVec3) -> DVec3 {
+    let seen = projector.visible(&[from, tip], free_part(projector.clear), 0.01).into_iter();
+    seen.max_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from))).unwrap_or(tip)
+}
+
+impl Places {
+    /// Brings the handles to where they show in `view`. `place` turns what is
+    /// measured on the seam into where that is, `half` is half its size, and
+    /// `up` how long the arrow is.
+    fn new(
+        projector: &Projector,
+        (view, near): (Rect, f64),
+        place: impl Fn(DVec3) -> DVec3,
+        half: DVec2,
+        up: f64,
+    ) -> Self {
+        let back = |list: Vec<DVec3>| {
+            let (o, x, y, z) = (place(DVec3::ZERO), place(DVec3::X), place(DVec3::Y), place(DVec3::Z));
+            list.into_iter().map(move |p| DVec3::new((x - o).dot(p - o), (y - o).dot(p - o), (z - o).dot(p - o)))
+        };
+        // The farthest that shows on the way from one point to another.
+        let farthest = |from: DVec3, to: DVec3| {
+            let seen = back(projector.visible(&[place(from), place(to)], view, near));
+            seen.max_by(|a, b| a.distance_squared(from).total_cmp(&b.distance_squared(from)))
+        };
+        // The same, but not too far from where it begins to show.
+        let arrow = |from: DVec3, to: DVec3| {
+            let mut end = farthest(from, to)?;
+            let start = farthest(to, from)?;
+            let first = projector.to_screen(place(start))?;
+            let fits = |p: DVec3| projector.to_screen(place(p)).is_some_and(|q| q.distance(first) <= LONGEST);
+            if !fits(end) {
+                let (mut near, mut far) = (start, end);
+                for _ in 0..30 {
+                    let half = (near + far) / 2.0;
+                    if fits(half) { near = half } else { far = half }
+                }
+                end = near;
+            }
+            Some(end)
+        };
+        let long = |from: DVec3, to: Option<DVec3>| {
+            let ends = projector.to_screen(place(from)).zip(projector.to_screen(place(to?)));
+            ends.map(|(a, b)| a.distance(b))
+        };
+        let knob = |to: DVec3| farthest(DVec3::ZERO, to).filter(|p| p.length() > to.length() * 0.1);
+        let knobs = [knob(DVec3::Y * half.y), knob(DVec3::X * half.x)];
+        let tip = DVec3::Z * up;
+        let head = arrow(DVec3::ZERO, tip);
+        let whole = head.is_some_and(|p| p.distance(tip) < up * 1e-6);
+        let mut out = Self { base: DVec3::ZERO, spots: [head, knobs[0], knobs[1]] };
+        if whole || long(DVec3::ZERO, head).is_some_and(|l| l >= SHORTEST) {
+            return out;
+        }
+        // Too close for that. It starts from the middle of what shows of the
+        // seam instead, and goes to the side with more room.
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let sheet = corners.map(|(x, y)| place(DVec3::new(x * half.x, y * half.y, 0.0)));
+        let seen: Vec<DVec3> = back(projector.visible(&sheet, view, near)).collect();
+        if seen.is_empty() {
+            return out;
+        }
+        let base = seen.iter().sum::<DVec3>() / seen.len() as f64;
+        let ways = [tip, -tip].map(|way| arrow(base, base + way));
+        let [above, below] = ways.map(|end| long(base, end).unwrap_or(0.0));
+        let head = if above >= SHORTEST || above >= below { ways[0] } else { ways[1] };
+        if head.is_some() {
+            (out.base, out.spots[0]) = (base, head);
+        }
+        out
+    }
+}
+
 pub(super) fn line(out: &mut Vec<Vertex>, a: DVec3, b: DVec3, color: [f32; 4]) {
     out.extend([vertex(a, color), vertex(b, color)]);
 }
@@ -234,19 +332,26 @@ impl App {
         shown.filter_map(hit).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
-    /// Middle and half-size of the flat seam, and the handle positions: move,
-    /// then two tilts.
-    fn handle_points(&self, piece: &Piece) -> (DVec3, DVec2, [DVec3; 3]) {
+    /// Middle and half-size of the flat seam, and the length of its arrow.
+    fn sheet(&self, piece: &Piece) -> (DVec3, DVec2, f64) {
         let seam = self.setup.flat.seam();
         let (lo, hi) = self.seam_bounds().unwrap_or((piece.lo, piece.hi));
         let half = (hi - lo) / 2.0;
         let margin = half.length() * 0.12;
         let extent = |v: DVec3| (seam.rotation * v).abs().dot(half) + margin;
         let size = DVec2::new(extent(DVec3::X), extent(DVec3::Y));
-        let middle = seam.origin + self.offset(piece);
-        let at = |v: DVec3| middle + seam.rotation * v;
-        let up = half.length() * 0.6;
-        (middle, size, [at(DVec3::Z * up), at(DVec3::Y * size.y), at(DVec3::X * size.x)])
+        (seam.origin + self.offset(piece), size, half.length() * 0.6)
+    }
+
+    /// The handles of the flat seam, where they can be reached. They keep their
+    /// places while one is dragged.
+    fn places(&self, projector: &Projector, piece: &Piece, view: Rect) -> Places {
+        self.held.unwrap_or_else(|| {
+            let (middle, half, up) = self.sheet(piece);
+            let rotation = self.setup.flat.seam().rotation;
+            let near = self.camera.distance as f64 * 0.25;
+            Places::new(projector, (free_part(view), near), |v| middle + rotation * v, half, up)
+        })
     }
 
     /// Lets the seam be moved and tilted by its handles. Returns whether the
@@ -259,19 +364,20 @@ impl App {
         view: Rect,
     ) -> bool {
         let seam = self.setup.flat.seam();
-        let (_, half, points) = self.handle_points(piece);
+        let (middle, half, _) = self.sheet(piece);
+        let places = self.places(projector, piece, view);
         let axis = self.setup.flat.axis;
         // The way each handle travels as its value grows.
         let base = axis.base() * DQuat::from_rotation_x(self.setup.flat.tilt[0].to_radians());
         let ways = [seam.normal(), base * DVec3::Z, -seam.normal()];
         let mut busy = false;
-        let reaches = [half.max_element(), half.y, half.x];
+        let mut held = None;
         for (n, handle) in [Handle::Move, Handle::Tilt(0), Handle::Tilt(1)].into_iter().enumerate() {
-            let Some(at) = projector.to_screen(points[n]).filter(|p| view.contains(*p)) else {
-                continue;
-            };
+            let Some(spot_at) = places.spots[n] else { continue };
+            let point = middle + seam.rotation * spot_at;
+            let Some(at) = projector.to_screen(point) else { continue };
             // Centre the grab area on the arrow head, which points past `at`.
-            let nudge = match projector.to_screen(seam.origin + self.offset(piece)) {
+            let nudge = match projector.to_screen(middle + seam.rotation * places.base) {
                 Some(start) if n == 0 => (at - start).normalized() * 6.0,
                 _ => Vec2::ZERO,
             };
@@ -282,8 +388,11 @@ impl App {
                 busy = true;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
-            let reach = reaches[n];
-            let Some(moved) = drag_along(&r, projector, points[n], ways[n], reach) else { continue };
+            if r.dragged() {
+                held = Some(places);
+            }
+            let reach = if n == 0 { half.max_element() } else { spot_at.length() };
+            let Some(moved) = drag_along(&r, projector, point, ways[n], reach) else { continue };
             let flat = &mut self.setup.flat;
             match handle {
                 Handle::Move => {
@@ -299,20 +408,24 @@ impl App {
                 }
             }
         }
+        self.held = held;
         busy
     }
 
     fn draw_handles(&self, painter: &egui::Painter, projector: &Projector, piece: &Piece, view: Rect) {
-        let (middle, half, points) = self.handle_points(piece);
+        let (middle, half, _) = self.sheet(piece);
+        let places = self.places(projector, piece, view);
         let offset = self.offset(piece);
         let seam = self.setup.flat.seam();
         let corner = |x: f64, y: f64| seam.origin + seam.rotation * DVec3::new(x * half.x, y * half.y, 0.0);
         let sheet = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
         self.draw_mirrored(painter, projector, &sheet, offset);
-        let start = projector.to_screen(middle);
-        for (n, p) in points.iter().enumerate() {
-            let Some(at) = projector.to_screen(*p).filter(|p| view.contains(*p)) else { continue };
+        let place = |v: DVec3| projector.to_screen(middle + seam.rotation * v);
+        for (n, p) in places.spots.iter().enumerate() {
+            let Some(at) = p.and_then(place) else { continue };
             if n == 0 {
+                // A little below its head, if it starts behind the eye.
+                let start = place(places.base).or_else(|| place(p.unwrap_or_default() * 0.9));
                 arrow(painter, start, at, "Move");
             } else {
                 knob(painter, at, ["", "Tilt", "Turn"][n]);
@@ -332,7 +445,7 @@ impl App {
         value: &mut f64,
         range: std::ops::RangeInclusive<f64>,
     ) -> bool {
-        let tip = from + way * (*value + self.arrow_room());
+        let tip = in_reach(projector, from, from + way * (*value + self.arrow_room()));
         let Some(at) = projector.to_screen(tip) else { return false };
         let area = Rect::from_center_size(at, Vec2::splat(34.0));
         let r = ui.interact(area, ui.scope_id().with(("size", name)), Sense::drag());
@@ -362,7 +475,7 @@ impl App {
         value: f64,
         text: &str,
     ) {
-        let tip = from + way * (value + self.arrow_room());
+        let tip = in_reach(projector, from, from + way * (value + self.arrow_room()));
         if let Some(at) = projector.to_screen(tip) {
             arrow(painter, projector.to_screen(from), at, "");
             tag(painter, at + vec2(22.0, -10.0), text);
@@ -521,7 +634,7 @@ impl App {
         let seam = self.setup.flat.seam();
         let normal = seam.normal();
         scene.seam = SeamPaint::Plane(normal.as_vec3().extend(normal.dot(seam.origin) as f32));
-        let (middle, half, _) = self.handle_points(piece);
+        let (middle, half, _) = self.sheet(piece);
         let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
             .map(|(x, y)| middle + seam.rotation * DVec3::new(x * half.x, y * half.y, 0.0));
         let glass = [1.0, 0.58, 0.20, 0.13];
@@ -615,5 +728,47 @@ pub(super) fn knob(painter: &egui::Painter, at: Pos2, name: &str) {
     painter.circle(at, if on { 9.0 } else { 7.0 }, PALE, edge);
     if on {
         name_at(painter, at, name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::Camera;
+
+    #[test]
+    fn the_arrow_stays_in_reach_when_zoomed_in() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 900.0));
+        let clear = Rect::from_min_max(pos(104.0, 64.0), pos(1112.0, 804.0));
+        let (half, up) = (DVec2::new(35.0, 30.0), 50.0);
+        for tilt in [0.0, 0.5] {
+            let turn = DQuat::from_rotation_x(tilt);
+            let place = |v: DVec3| DVec3::Z * 60.0 + turn * v;
+            for (yaw, pitch) in [(0.0, 0.0), (0.4, 0.15), (2.0, -0.2), (-1.0, 0.7), (0.3, 1.4)] {
+                for distance in [400.0, 150.0, 60.0, 25.0, 8.0] {
+                    // On the seam where it comes out of a model.
+                    let target = place(DVec3::new(8.0, -12.0, 0.0)).as_vec3();
+                    let camera = Camera { target, distance, yaw, pitch, flat: false };
+                    let projector = camera.projector(rect, clear);
+                    let near = distance as f64 * 0.25;
+                    let places = Places::new(&projector, (free_part(clear), near), place, half, up);
+                    let at = |v| projector.to_screen(place(v)).unwrap();
+                    let head = at(places.spots[0].unwrap());
+                    assert!(free_part(clear).expand(0.1).contains(head), "{yaw} {pitch} {distance}: {head:?}");
+                    // Looking straight along it, there is no length to see.
+                    if pitch < 1.0 {
+                        let long = head.distance(at(places.base));
+                        assert!(long >= 50.0, "{yaw} {pitch} {distance}: {long}");
+                    }
+                    for knob in places.spots[1..].iter().flatten() {
+                        assert!(clear.contains(at(*knob)));
+                    }
+                    if distance == 400.0 {
+                        let ends = [DVec3::Z * up, DVec3::Y * half.y, DVec3::X * half.x];
+                        assert!(places.spots.iter().zip(ends).all(|(a, b)| a.unwrap().distance(b) < 1e-3));
+                    }
+                }
+            }
+        }
     }
 }

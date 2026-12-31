@@ -156,6 +156,8 @@ pub struct App {
 
     camera: Camera,
     grip: steer::Grip,
+    /// Where the handles of the flat seam are on it while one is dragged.
+    held: Option<stage::Places>,
     cube: cube::Cube,
     /// How far the pieces are pulled away from each other for viewing.
     apart: f64,
@@ -254,6 +256,7 @@ impl App {
             updates: Updates::new(&cc.egui_ctx, stored("updates").is_none_or(|s| s != "off")),
             camera: Camera::default(),
             grip: Default::default(),
+            held: None,
             cube: Default::default(),
             apart: 0.0,
             bed,

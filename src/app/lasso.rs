@@ -33,7 +33,7 @@ pub(super) struct PlugView {
     middle: DVec3,
 }
 
-const SNAP: f32 = 12.0;
+pub(super) const SNAP: f32 = 12.0;
 
 fn middle(points: &[DVec3]) -> DVec3 {
     points.iter().sum::<DVec3>() / points.len().max(1) as f64
@@ -479,12 +479,16 @@ impl App {
                 if pointer.and_then(hit).is_some() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
-                let start = lasso.knots.first().and_then(|c| projector.to_screen(*c + offset));
-                let near = |at: Pos2| start.is_some_and(|s| s.distance(at) < SNAP);
+                // One behind the model isn't what was clicked.
+                let place = |p: DVec3| {
+                    let at = projector.to_screen(p + offset)?;
+                    shows(&around, projector, offset, at, p).then_some(at)
+                };
+                let near = |at: Pos2| lasso.at_start(at, place);
                 let typing = ui.ctx().egui_wants_keyboard_input();
                 let enter = !typing && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if lasso.knots.len() > 2 && (enter || clicked.is_some_and(near)) {
-                    lasso.closed = true;
+                    lasso.close(place);
                 } else if let Some((point, _)) = clicked.and_then(hit) {
                     lasso.knots.push(point);
                 }
@@ -604,12 +608,11 @@ impl App {
         around: &Around,
     ) -> bool {
         let Some(lasso) = self.setup.lasso() else { return false };
-        // While a circle is being drawn its points aren't there to grab, and
-        // the first of open ones is there to click.
+        // While a circle is being drawn its points aren't there to grab.
         if self.stroke.is_some() || lasso.border.is_some() || lasso.circle.is_some() {
             return false;
         }
-        let closed = lasso.closed;
+        let (closed, count) = (lasso.closed, lasso.knots.len());
         let mut busy = false;
         for (n, p) in lasso.knots.clone().into_iter().enumerate() {
             let Some(at) = projector.to_screen(p + offset) else { continue };
@@ -617,14 +620,31 @@ impl App {
                 continue;
             }
             let area = Rect::from_center_size(at, Vec2::splat(20.0));
-            let sense = if closed { Sense::click_and_drag() } else { Sense::drag() };
-            let r = ui.interact(area, ui.scope_id().with(("knot", n)), sense);
+            // It has to take clicks as well, as they don't reach what is below.
+            let id = ui.scope_id().with(("knot", n));
+            let r = ui.interact(area, id, Sense::click_and_drag());
             spot(ui, &format!("knot {n}"), &r);
             if r.hovered() || r.dragged() {
                 busy = true;
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                let closes = !closed && n == 0 && count > 2 && !r.dragged();
+                let hand = if closes { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Grab };
+                ui.ctx().set_cursor_icon(hand);
             }
             let Some(lasso) = self.setup.lasso_mut() else { break };
+            // A click on the first point closes the line, and so does pulling
+            // the last one onto it.
+            let place = |p: DVec3| {
+                let at = projector.to_screen(p + offset)?;
+                shows(around, projector, offset, at, p).then_some(at)
+            };
+            let let_go = r.drag_stopped_by(egui::PointerButton::Primary) && n + 1 == count;
+            if !closed && count > 2 + let_go as usize && (r.clicked() || let_go) {
+                let to = r.interact_pointer_pos().or(ui.input(|i| i.pointer.latest_pos()));
+                if to.is_some_and(|to| lasso.at_start(to, place)) {
+                    lasso.close(place);
+                    break;
+                }
+            }
             if r.dragged_by(egui::PointerButton::Primary) {
                 let to = r.interact_pointer_pos().and_then(|at| {
                     let (from, to) = projector.ray(at);

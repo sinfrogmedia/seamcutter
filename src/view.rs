@@ -150,7 +150,7 @@ impl Camera {
         let shift = Mat4::from_translation(Vec3::new(off.x, -off.y, 0.0));
         let matrix =
             shift * lens * glam::camera::rh::view::look_at_mat4(self.eye(), self.target, self.up());
-        Projector { matrix, inverse: matrix.inverse(), rect }
+        Projector { matrix, inverse: matrix.inverse(), rect, clear }
     }
 }
 
@@ -160,6 +160,8 @@ pub struct Projector {
     pub matrix: Mat4,
     inverse: Mat4,
     rect: Rect,
+    /// What no card covers.
+    pub clear: Rect,
 }
 
 impl Projector {
@@ -171,6 +173,40 @@ impl Projector {
                 self.rect.center().y - c.y / c.w * self.rect.height() / 2.0,
             )
         })
+    }
+
+    /// The part of a flat shape that shows inside `view` and is at least `near`
+    /// in front of the eye: its corners, or none.
+    pub fn visible(&self, shape: &[DVec3], view: Rect, near: f64) -> Vec<DVec3> {
+        let m = self.matrix.as_dmat4();
+        let (x, y, w) = (m.row(0), m.row(1), m.row(3));
+        let (half, middle) = (self.rect.size() / 2.0, self.rect.center());
+        let side = |v: f32| v as f64;
+        // How far inside each edge a point is, times its depth.
+        let edges = [
+            w - glam::DVec4::W * near,
+            x * side(half.x) + w * side(middle.x - view.left()),
+            w * side(view.right() - middle.x) - x * side(half.x),
+            w * side(middle.y - view.top()) - y * side(half.y),
+            y * side(half.y) + w * side(view.bottom() - middle.y),
+        ];
+        let mut shape = shape.to_vec();
+        for edge in edges {
+            let inside = |p: DVec3| edge.dot(p.extend(1.0));
+            let mut left = Vec::with_capacity(shape.len() + 1);
+            for (i, &a) in shape.iter().enumerate() {
+                let b = shape[(i + 1) % shape.len()];
+                let (from, to) = (inside(a), inside(b));
+                if from >= 0.0 {
+                    left.push(a);
+                }
+                if (from >= 0.0) != (to >= 0.0) {
+                    left.push(a.lerp(b, from / (from - to)));
+                }
+            }
+            shape = left;
+        }
+        shape
     }
 
     /// The line of sight under a screen point, from near to far.
