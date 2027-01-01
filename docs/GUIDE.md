@@ -43,7 +43,7 @@ Nothing you do changes the file you opened, and Ctrl+Z takes back every step.
 
 ![The window, with numbers on its parts](window.png)
 
-1. **File menu, undo, redo, steps and help.** A dot after the name means there is
+1. **File menu, undo, redo, steps, size and help.** A dot after the name means there is
    something you haven't saved. The list holds every cut so far (see
    [Changing an earlier cut](#changing-an-earlier-cut)).
 2. **Projects, Seam Painter, Seam Cutter.** Switch between them whenever you like.
@@ -92,6 +92,21 @@ result next to the original:
 
 Shadows in the picture may become a color of their own. Paint over them, or use **Merge
 colors**. Compressed GLB files (Draco or meshopt) can't be read.
+
+### Change the size
+
+Click the double arrow at the top, next to the help. Type a new **Height**, **Width** or
+**Depth**, in millimeters or inches, or set the **Scale** in percent.
+
+- **Keep proportions** changes all sides alike. Switch it off to make the model only
+  taller, or only wider.
+- Your colors stay, and the model stays on the ground. Undo brings the old size back.
+- Pieces you have sliced change together, so they still fit each other. The space in
+  their joints changes too, though: at half the size, a gap of 0.15 mm is only 0.08 mm.
+  So set the size **before** you slice, if you can.
+
+The program remembers whether you use millimeters or inches, and shows the sizes of the
+pieces that way. The settings of the tools are always in millimeters.
 
 ## Seam Painter: give it color
 
@@ -270,7 +285,7 @@ printer differs. **Print a fit test** saves a small print with five sockets, mar
 together.
 
 When you detach by **Colors** with a **Recess**, what you clicked gets a body with a flat
-end to print it on, such as a neck below a head. *Taper* makes it narrower on its way in,
+end to print it on, such as a neck below a head. It slides straight in. *Taper* makes it narrower on its way in,
 so that it finds its place. With the other ways, *Slope* sets how far the walls lean in:
 at 45° and more they print without support.
 

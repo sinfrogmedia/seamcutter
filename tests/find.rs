@@ -4,6 +4,7 @@ use manifold_rust::manifold::Manifold;
 use seamcutter::apart;
 use seamcutter::around::{self, Film, Skin};
 use seamcutter::find::{Dab, Finder, Mirror, onto};
+use seamcutter::mesh::Mesh;
 use seamcutter::paint::Colored;
 
 fn ball(r: f64, x: f64, y: f64, z: f64) -> Manifold {
@@ -594,4 +595,45 @@ fn a_recess_keeps_a_hollow_and_says_early_when_there_is_no_room() {
     let skin = painted(&rod, |p| if p.z > 10.0 { 2 } else { 1 });
     let line = apart::picked(&skin, &[(DVec3::new(1.0, 0.0, 30.0), 2)]).line.unwrap();
     assert!(cut(&skin, &line).err().unwrap().contains("no room"));
+}
+
+#[test]
+fn a_neck_slides_out_of_its_collar() {
+    // A neck that widens down to the crease where a collar stands up around it.
+    let p = |x: f64, y: f64| manifold_rust::linalg::Vec2::new(x, y);
+    let side = vec![p(0.0, 0.0), p(25.0, 0.0), p(20.0, 30.0), p(11.0, 37.0), p(8.5, 36.0), p(8.0, 30.0), p(3.0, 34.0), p(3.0, 60.0), p(0.0, 60.0)];
+    let solid = Manifold::revolve(&vec![side], 96, 360.0).refine_to_length(0.8);
+    let mut mesh = Mesh::from_solid(&solid);
+    mesh.paint = mesh
+        .tris
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.verts[i as usize]);
+            let m = (a + b + c) / 3.0;
+            // The collar faces the neck.
+            let outward = (b - a).cross(c - a).truncate().dot(m.truncate()) > -1e-6;
+            1 + (m.z > 30.0 && m.truncate().length() < 8.0 && outward) as u8
+        })
+        .collect();
+    let skin = Skin::of_mesh(mesh);
+    let line = apart::area(&skin, DVec3::new(3.0, 0.0, 50.0), 2).unwrap();
+    for gap in [0.1, 0.3] {
+        let recess = around::Recess { depth: 3.0, rim: 3.0, slope: 45.0, gap, flip: false, taper: 10.0 };
+        let halves = apart::cut(around::Whole::Lent(&skin), &line, Some(around::Join::Recess(recess))).unwrap();
+        let (piece, rest) = if halves.second_up { (halves.above, halves.below) } else { (halves.below, halves.above) };
+        // Nothing of it is wider than where it meets the collar.
+        let b = piece.bounding_box();
+        assert!(b.max.x < 8.1 && b.min.x > -8.1, "{:?}", b);
+        assert!(b.min.z < 27.5, "{:?}", b);
+        // It reaches the collar all around, without a ledge below.
+        near(width(&piece, 30.0), 16.0, 0.1);
+        let [edge, below] = [29.9, 27.5].map(|z| width(&piece, z));
+        assert!((14.0..edge).contains(&below), "{edge} {below}");
+        // It meets nothing on its way out, even if it isn't quite straight.
+        for (x, z) in [(0.0, 0.0), (0.0, 0.5), (gap * 0.5, 1.0), (0.0, 2.0), (gap, 3.0), (0.0, 6.0)] {
+            let moved = piece.translate(manifold_rust::linalg::Vec3::new(x, 0.0, z));
+            let overlap = moved.intersection(&rest).volume();
+            assert!(overlap < 0.1, "{gap} {x} {z}: {overlap}");
+        }
+    }
 }

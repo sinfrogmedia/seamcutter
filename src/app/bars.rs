@@ -135,6 +135,9 @@ impl App {
                     .layout(egui::Layout::top_down(egui::Align::Min))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| self.steps_menu(ui));
+                if icon_button(ui, Icon::Size, "Resize the model", self.can_resize()).clicked() {
+                    self.ask_size();
+                }
                 if icon_button(ui, Icon::Help, "Keys and mouse (F1)", true).clicked() {
                     self.help = true;
                 }
@@ -228,11 +231,15 @@ impl App {
         note(ui, "Change an earlier one, and the later ones are done again.");
         let editing = self.editing.as_ref().map(|e| e.uid);
         let project = self.editing.as_ref().map_or(&self.project, |e| &e.back.0);
-        let list: Vec<_> = project.steps.iter().map(|s| (s.uid, s.label.clone())).collect();
+        // Where later steps are depends on the size.
+        let sized = |s: &Step| matches!(s.action, Action::Resize { .. });
+        let list: Vec<_> = project.steps.iter().map(|s| (s.uid, s.label.clone(), sized(s))).collect();
+        let mut size = false;
         let idle = self.busy.is_none();
         let (mut change, mut remove) = (None, None);
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-            for (i, (uid, label)) in list.iter().enumerate() {
+            for (i, (uid, label, sized)) in list.iter().enumerate() {
+                let idle = idle && (!sized || (i + 1 == list.len() && editing.is_none()));
                 ui.horizontal(|ui| {
                     let color = if editing == Some(*uid) { ACCENT } else { TEXT };
                     let text = RichText::new(format!("{}  {label}", i + 1)).color(color);
@@ -242,8 +249,11 @@ impl App {
                         ui.add(egui::Label::new(text).truncate());
                     });
                     let r = ui.add_enabled(idle, egui::Button::new("Change"));
+                    let r = r.on_disabled_hover_text("Later steps need this size. Undo them first, or resize again.");
                     spot(ui, &format!("change {}", i + 1), &r);
-                    if r.clicked() {
+                    if r.clicked() && *sized {
+                        size = true;
+                    } else if r.clicked() {
                         change = Some(i);
                     }
                     let r = icon_button(ui, Icon::Close, "Take it out", idle);
@@ -254,6 +264,10 @@ impl App {
                 });
             }
         });
+        if size {
+            self.ask_size();
+            ui.close();
+        }
         if let Some(i) = change {
             self.edit_step(&ui.ctx().clone(), i);
             ui.close();
@@ -379,7 +393,7 @@ impl App {
             BedFit::FitsTurned => ("fits on its side", MUTED),
             BedFit::TooBig => ("too big to print", BAD),
         };
-        let size = format!("{:.0} × {:.0} × {:.0} mm, {fit}", s.x, s.y, s.z);
+        let size = format!("{}, {fit}", resize::size_text(s, self.inches));
         let faded = if piece.visible { 1.0 } else { 0.45 };
         let painter = ui.painter();
         let name = painter.layout_no_wrap(piece.name.clone(), strong(14.5), TEXT);

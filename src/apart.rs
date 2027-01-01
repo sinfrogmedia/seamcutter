@@ -459,11 +459,29 @@ struct Lip<'a> {
 }
 
 impl Lip<'_> {
-    /// Moves a ring on the surface, along a `rim`, into the solid.
-    fn sink(&self, ring: &mut [DVec3], rim: &[u32]) {
+    /// Moves a ring on the surface, along a `rim`, into the solid. It never gets
+    /// wider than the rim, seen the way that the part goes in. Returns for each
+    /// point how much of a side it gets, from 0 to 1: that needs space to slide.
+    fn sink(&self, ring: &mut [DVec3], rim: &[u32]) -> Vec<f64> {
         /// How thick the edge gets.
         const THICK: f64 = 2.0;
+        /// How much narrower it is there at least. So it slides, and leads over to
+        /// the body without a ledge.
+        const DRAFT: f64 = 0.7;
         let n = ring.len();
+        let length: f64 = (0..n).map(|i| ring[i].distance(ring[(i + 1) % n])).sum();
+        let draft = (length * 0.02).min(DRAFT);
+        let turn: DVec3 = (0..n).map(|i| (ring[i] - ring[0]).cross(ring[(i + 1) % n] - ring[0])).sum();
+        let around = self.into * turn.dot(self.into).signum();
+        // Away from the part, square to the way in.
+        let beside: Vec<DVec3> = (0..n)
+            .map(|i| (ring[(i + 2) % n] - ring[(i + n - 2) % n]).cross(around).normalize_or_zero())
+            .collect();
+        // Straight in, and to the inside as far as it leads there.
+        let straight = |i: usize, to: DVec3| {
+            let out = to.dot(beside[i]).min(0.0);
+            self.into * to.dot(self.into).max(0.0) + beside[i] * out
+        };
         let mesh = &self.skin.mesh;
         let mut ways: Vec<DVec3> = ring
             .iter()
@@ -481,55 +499,89 @@ impl Lip<'_> {
             }
         };
         even(&mut ways);
-        for (p, way) in ring.iter().zip(&mut ways) {
+        for (i, (p, way)) in ring.iter().zip(&mut ways).enumerate() {
             // It has to come out again the same way.
-            let mut to = way.normalize_or_zero();
-            to = (to - self.into * to.dot(self.into).min(0.0)).normalize_or_zero();
+            let to = straight(i, way.normalize_or_zero()).normalize_or(self.into);
             let room = self.skin.picker.way_out(*p + to * 0.05, to, THICK * 4.0);
             *way = to * room.map_or(THICK, |r| (r / 3.0).min(THICK));
         }
         even(&mut ways);
-        ring.iter_mut().zip(&ways).for_each(|(p, way)| *p += *way);
+        let mut sides = Vec::new();
+        for (i, (p, way)) in ring.iter_mut().zip(&ways).enumerate() {
+            let way = straight(i, *way);
+            let steep = way.normalize_or_zero().dot(self.into);
+            sides.push(((steep - 0.3) / 0.5).clamp(0.0, 1.0));
+            *p += way - beside[i] * (draft * (way.length() / THICK).min(1.0) + way.dot(beside[i])).max(0.0);
+        }
+        sides
     }
 }
 
 /// Walls off a hole in a surface. `rim` runs around it, and the wall is to its
 /// left. Returns new points, and triangles that count on from `first`. With a
 /// `Lip` it goes straight into the surface at first, so that neither side ends
-/// in a thin edge.
-fn wall(mesh: &Mesh, rim: &[u32], first: u32, lip: Option<&Lip>) -> (Vec<DVec3>, Vec<[u32; 3]>) {
+/// in a thin edge. With a `gap` there are triangles for a second wall, that is
+/// the same but for its edge, which is that much farther in.
+#[allow(clippy::type_complexity)]
+fn wall(
+    mesh: &Mesh,
+    rim: &[u32],
+    first: u32,
+    lip: Option<&Lip>,
+    gap: f64,
+) -> (Vec<DVec3>, Vec<[u32; 3]>, Option<Vec<[u32; 3]>>) {
     let points: Vec<DVec3> = rim.iter().map(|&v| mesh.verts[v as usize]).collect();
     let n = points.len();
     let line = Loop { out: vec![DVec3::Z; n], points, ..Loop::default() };
     let length = line.length();
     if n < 12 || length < 1.0 {
         let middle = line.points.iter().sum::<DVec3>() / n as f64;
-        return (vec![middle], (0..n).map(|i| [rim[i], rim[(i + 1) % n], first]).collect());
+        return (vec![middle], (0..n).map(|i| [rim[i], rim[(i + 1) % n], first]).collect(), None);
     }
     let mut ring = line.smoothed((length / 40.0).min(1.0)).points;
-    if let Some(lip) = lip {
-        lip.sink(&mut ring, rim);
-    }
+    let sides = lip.map(|lip| lip.sink(&mut ring, rim));
     let rings = Film::inner(&ring);
-    let film = Mesh { verts: rings.iter().flatten().copied().collect(), ..Film::net(&rings) };
+    let mut film = Mesh { verts: rings.iter().flatten().copied().collect(), ..Film::net(&rings) };
     let around = rings[rings.len() - 1].len();
-    let ring = first + (film.verts.len() - around) as u32;
-    let mut tris: Vec<[u32; 3]> = film.tris.iter().map(|t| t.map(|v| v + first)).collect();
-    // Join the last ring to the rim, taking the next step on whichever is behind.
-    let (mut i, mut j, mut passed) = (0, 0, 0.0);
-    while i < n || j < around {
-        let (a, b) = (rim[i % n], ring + (j % around) as u32);
-        let step = line.points[i % n].distance(line.points[(i + 1) % n]);
-        if i < n && (j == around || passed + step / 2.0 <= (j as f64 + 0.5) / around as f64 * length) {
-            tris.push([a, rim[(i + 1) % n], b]);
-            passed += step;
-            i += 1;
-        } else {
-            tris.push([b, a, ring + ((j + 1) % around) as u32]);
-            j += 1;
+    // The net up to one of the rings, joined to the rim.
+    let joined = |film: &Mesh, count: usize| {
+        let ring = first + (1 + (count - 2) * around) as u32;
+        let used = (count - 2) * around * 2 + around;
+        let mut tris: Vec<[u32; 3]> = film.tris[..used].iter().map(|t| t.map(|v| v + first)).collect();
+        // Join the last ring to the rim, taking the next step on whichever is behind.
+        let (mut i, mut j, mut passed) = (0, 0, 0.0);
+        while i < n || j < around {
+            let (a, b) = (rim[i % n], ring + (j % around) as u32);
+            let step = line.points[i % n].distance(line.points[(i + 1) % n]);
+            if i < n && (j == around || passed + step / 2.0 <= (j as f64 + 0.5) / around as f64 * length) {
+                tris.push([a, rim[(i + 1) % n], b]);
+                passed += step;
+                i += 1;
+            } else {
+                tris.push([b, a, ring + ((j + 1) % around) as u32]);
+                j += 1;
+            }
         }
-    }
-    (film.verts, tris)
+        tris
+    };
+    let all = rings.len();
+    let closest = |r: usize| {
+        let far = rings[r].iter().zip(&rings[all - 1]).map(|(a, b)| a.distance(*b));
+        far.sum::<f64>() / around as f64
+    };
+    let inner = lip.is_some().then(|| (all / 2..all).rev().find(|&r| closest(r) >= gap)).flatten();
+    let tris = joined(&film, all);
+    let inner = inner.zip(sides).map(|(r, sides)| {
+        // The same net, but with this ring as its last, moved in where it has to be.
+        let start = film.verts.len() as u32;
+        let last = (1 + (r - 1) * around) as u32;
+        let edge = |i: usize| rings[all - 1][i].lerp(rings[r][i], sides[i]);
+        film.verts.extend((0..around).map(edge));
+        let moved = |v: u32| if v >= first + last { v - last + start } else { v };
+        // Those of the rim are numbered below `first`.
+        joined(&film, r + 1).into_iter().map(|t| t.map(moved)).collect()
+    });
+    (film.verts, tris, inner)
 }
 
 /// The outlines of the cells that are set, evened out, in steps of `step`.
@@ -1169,7 +1221,7 @@ pub fn preview(skin: &Skin, line: &Loop, r: &Recess) -> Result<Ghost, String> {
     let at = |i: usize| mesh.verts[rim[i % rim.len()] as usize];
     let up: DVec3 = (0..rim.len()).map(|i| (at(i) - at(0)).cross(at(i + 1) - at(0))).sum();
     let lip = lip(skin, line, up, r);
-    let (verts, tris) = wall(mesh, &rim, mesh.verts.len() as u32, lip.as_ref());
+    let (verts, tris, _) = wall(mesh, &rim, mesh.verts.len() as u32, lip.as_ref(), 0.0);
     let used = tris.iter().flatten().map(|&i| match (i as usize).checked_sub(mesh.verts.len()) {
         Some(i) => verts[i],
         None => mesh.verts[i as usize],
@@ -1268,6 +1320,10 @@ pub fn cut(skin: Whole, line: &Loop, join: Option<Join>) -> Result<Halves, Strin
         Some(Join::Recess(r)) => lip(&skin, line, facing(&mesh, &found), &r),
         _ => None,
     };
+    let (gap, flip) = match join {
+        Some(Join::Recess(r)) => (r.gap, r.flip),
+        _ => (0.0, false),
+    };
     for (label, rim) in found {
         if label != 2 {
             continue;
@@ -1278,7 +1334,7 @@ pub fn cut(skin: Whole, line: &Loop, join: Option<Join>) -> Result<Halves, Strin
             let turn = (0..rim.len()).map(|i| (at(i) - at(0)).cross(at(i + 1) - at(0))).sum();
             longest = (length, turn, Vec::new());
         }
-        let (verts, tris) = wall(&mesh, &rim, mesh.verts.len() as u32, lip.as_ref());
+        let (verts, tris, inner) = wall(&mesh, &rim, mesh.verts.len() as u32, lip.as_ref(), gap);
         mesh.verts.extend(verts);
         if longest.2.is_empty() {
             longest.2 = tris.clone();
@@ -1286,7 +1342,9 @@ pub fn cut(skin: Whole, line: &Loop, join: Option<Join>) -> Result<Halves, Strin
         // The rim has its own side to the left, so the wall faces the other way
         // around there.
         for (n, list) in lists.iter_mut().enumerate() {
-            for t in &tris {
+            // What goes in gets the space around it.
+            let own = inner.as_ref().filter(|_| (n == 1) != flip).unwrap_or(&tris);
+            for t in own {
                 list.push(mesh.tris.len());
                 mesh.tris.push(if n == 0 { *t } else { [t[0], t[2], t[1]] });
                 mesh.paint.push(lining[n]);

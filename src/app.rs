@@ -17,6 +17,7 @@ mod names;
 mod paint;
 mod pen;
 mod piece;
+mod resize;
 mod search;
 mod shelf;
 mod stage;
@@ -166,6 +167,12 @@ pub struct App {
     keep_place: bool,
     /// Turning pieces so that they need the least support.
     turn_best: bool,
+    /// Sizes of models are shown in inches.
+    inches: bool,
+    /// The question for a new size, and whether to ask it once the colors are
+    /// on the model.
+    resize: Option<resize::Resize>,
+    wants_size: bool,
     /// Programs to open the pieces with, the preferred one first.
     slicers: Vec<Slicer>,
     /// Other ways up, picked by hand for some objects.
@@ -262,6 +269,9 @@ impl App {
             bed,
             keep_place: false,
             turn_best: stored("turn").is_none_or(|s| s != "off"),
+            inches: stored("inches").is_some_and(|s| s == "on"),
+            resize: None,
+            wants_size: false,
             slicers: slicers(stored("slicer")),
             turns: vec![],
             plate_undo: Default::default(),
@@ -528,8 +538,12 @@ impl App {
                         None => (self.project.clone(), self.setup.clone()),
                     };
                     self.remember(back);
+                    let ends = bounds(&self.project.pieces);
                     self.project = project;
                     self.picked.clear();
+                    // Another size changes nothing about what to slice.
+                    let resized = matches!(self.project.steps.last(), Some(s) if matches!(s.action, Action::Resize { .. }));
+                    let whole = if resized { self.setup.everything } else { whole };
                     self.setup.used(whole);
                     // Keys go on a seam, so the next one comes first.
                     if self.panel == Panel::Key {
@@ -541,7 +555,10 @@ impl App {
                     }
                     self.forget_marks();
                     self.warnings = warnings;
-                    if whole {
+                    self.find_again(ends);
+                    if resized {
+                        // They stay as far apart as they were.
+                    } else if whole {
                         self.apart = 0.0;
                     } else if self.apart == 0.0 {
                         self.apart = 0.25;
@@ -631,6 +648,16 @@ impl App {
         self.hover = None;
         self.search.clicked = None;
         self.search.erase = false;
+    }
+
+    /// Looks at all of the model if its size isn't the one it had.
+    fn find_again(&mut self, old: Option<(DVec3, DVec3)>) {
+        let size = |(lo, hi): (DVec3, DVec3)| (hi - lo).length();
+        if let (Some(old), Some(new)) = (old, bounds(&self.project.pieces))
+            && !(0.98..1.02).contains(&(size(new) / size(old).max(1e-9)))
+        {
+            self.camera.frame(new.0, new.1);
+        }
     }
 
     /// Keeps the previews up to date, one calculation at a time.
@@ -865,6 +892,7 @@ impl App {
         // Sorting the colors is no step, so it stays.
         project.reorder(self.project.order.clone());
         let now = (std::mem::replace(&mut self.project, project), self.setup.clone());
+        self.find_again(bounds(&now.0.pieces));
         if back { self.redo.push(now) } else { self.undo.push(now) }
         // The seam comes back too, to adjust it and slice again.
         self.setup = Setup { close_gaps: self.setup.close_gaps, ..setup };
@@ -1094,7 +1122,7 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         use egui::{Key, KeyboardShortcut, Modifiers};
-        if self.confirm_close || self.confirm_open.is_some() || self.confirm_paint || self.import.is_some() || self.backup.asks() {
+        if self.confirm_close || self.confirm_open.is_some() || self.confirm_paint || self.import.is_some() || self.resize.is_some() || self.backup.asks() {
             self.help = false;
             return;
         }
@@ -1184,6 +1212,7 @@ impl eframe::App for App {
             self.messages(&ctx, whole);
         }
         self.import_window(&ctx);
+        self.resize_window(&ctx);
         self.help_window(&ctx);
         self.questions(&ctx);
         self.lost_window(&ctx);
@@ -1242,6 +1271,7 @@ impl eframe::App for App {
         storage.set_string("bed", format!("{} {} {}", bed.x, bed.y, bed.z));
         storage.set_string("updates", switch(self.updates.at_start));
         storage.set_string("turn", switch(self.turn_best));
+        storage.set_string("inches", switch(self.inches));
         if let Some(slicer) = self.slicers.first() {
             storage.set_string("slicer", slicer.path.to_string_lossy().into_owned());
         }
@@ -1316,6 +1346,10 @@ fn describe(action: &Action, setup: &Setup) -> String {
         Action::SplitColors => return "Split by color".into(),
         Action::SeparateColors(_) => return "Colors taken off".into(),
         Action::SeparateLoose => return "Loose parts separated".into(),
+        Action::Resize { by, .. } if by.max_element() - by.min_element() < 1e-9 => {
+            return format!("Resized to {:.0}%", by.x * 100.0);
+        }
+        Action::Resize { .. } => return "Resized".into(),
         Action::Slice => match setup.tool {
             Tool::Flat => "Flat cut",
             Tool::Draw => "Drawn cut",

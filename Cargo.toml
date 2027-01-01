@@ -1,6 +1,6 @@
 [package]
 name = "seamcutter"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "Cut STL and 3MF models into printable pieces along seams you control"
 # Updates are looked for among the releases of this repository.

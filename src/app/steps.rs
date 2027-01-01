@@ -189,6 +189,15 @@ pub(super) fn perform(
     if let Action::Paint(ops) = action {
         return super::paint::paint_pieces(ops, setup, pieces, help.painted.as_ref());
     }
+    if let Action::Resize { by, about } = action {
+        return Ok(Outcome {
+            pieces: super::resize::resized(pieces, *by, *about)?,
+            message: "Changed the size.".into(),
+            warnings: vec![],
+            whole: setup.everything,
+            select: setup.selected,
+        });
+    }
     let first = perform_once(action, setup, pieces, uid, help)?;
     let wanted = *action == Action::Slice && setup.mirrored && setup.tool != Tool::Draw;
     let Some(mirror) = setup.mirror.filter(|_| wanted) else { return Ok(first) };
@@ -398,7 +407,7 @@ fn perform_once(
             let message = format!("Split into {} colors.", new.len());
             Made { changes: instead_of(&set, new), message, warnings: vec![], whole: true }
         }
-        Action::Paint(_) => return Err("painting is no cut.".into()),
+        Action::Paint(_) | Action::Resize { .. } => return Err("this is no cut.".into()),
         Action::SeparateColors(groups) => separate_colors(setup, pieces, piece, groups, help)?,
         Action::SeparateLoose => {
             let parts = mesh::loose_parts(&piece.body.solid());

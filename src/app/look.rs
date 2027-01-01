@@ -156,6 +156,7 @@ pub(super) enum Icon {
     Lock,
     Home,
     Help,
+    Size,
 }
 
 /// Draws an icon from lines on a 24 by 24 grid.
@@ -239,6 +240,11 @@ pub(super) fn icon(painter: &egui::Painter, which: Icon, at: Rect, color: Color3
         Icon::Home => {
             path(&[[3.0, 12.0], [12.0, 4.0], [21.0, 12.0]], false);
             path(&[[6.0, 10.0], [6.0, 20.0], [18.0, 20.0], [18.0, 10.0]], false);
+        }
+        Icon::Size => {
+            path(&[[4.0, 20.0], [20.0, 4.0]], false);
+            path(&[[12.5, 4.0], [20.0, 4.0], [20.0, 11.5]], false);
+            path(&[[4.0, 12.5], [4.0, 20.0], [11.5, 20.0]], false);
         }
         Icon::Help => {
             oval(12.0, 12.0, 9.5, 9.5, 0.0, 360.0);

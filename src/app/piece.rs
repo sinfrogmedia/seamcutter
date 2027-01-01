@@ -521,6 +521,8 @@ pub(super) enum Action {
     SeparateLoose,
     /// Colors put on in the painter.
     Paint(Vec<Op>),
+    /// Everything made larger or smaller. `about` stays where it is.
+    Resize { by: DVec3, about: DVec3 },
 }
 
 /// Something done to the pieces, kept so that it can be changed later.
